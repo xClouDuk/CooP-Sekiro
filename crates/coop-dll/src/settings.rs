@@ -385,6 +385,7 @@ fn apply(ini: &Ini, warn: &mut Vec<String>) {
     tuning::BOSS_HEALTH_SCALING.store(ini.num("boss_health_scaling", 50, 0, 1000, warn), Relaxed);
     tuning::ENEMY_POSTURE_SCALING.store(ini.num("enemy_posture_scaling", 60, 0, 1000, warn), Relaxed);
     tuning::BOSS_POSTURE_SCALING.store(ini.num("boss_posture_scaling", 50, 0, 1000, warn), Relaxed);
+    tuning::BOSS_AGGRO_TYPE.store(tuning::parse_boss_aggro(&ini.text("boss_aggro_type"), warn), Relaxed);
     tuning::SCALING_COUNT.store(tuning::parse_scaling_count(&ini.text("scaling_count"), warn), Relaxed);
     tuning::SYNC_ART_EFFECTS.store(ini.flag("sync_art_effects", true, warn), Relaxed);
     tuning::MERGE_QUESTS.store(ini.num("merge_quests", 1, 0, 2, warn) as u8, Relaxed);
@@ -596,6 +597,8 @@ enemy_health_scaling = 60
 boss_health_scaling = 50
 enemy_posture_scaling = 60
 boss_posture_scaling = 50
+; How bosses choose their target in co-op (host decides): default, dps, closest, random.
+boss_aggro_type = default
 ; With 3 or more players: session = every connected player counts for the scaling above,
 ; block = only the players in the host's map area. The host's value is used.
 scaling_count = session

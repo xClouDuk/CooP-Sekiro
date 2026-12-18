@@ -189,6 +189,7 @@ struct Inbox {
     packets: VecDeque<(u32, Vec<u8>)>,
     served_frame: HashMap<u32, u64>,
     frame_released_at: Option<Instant>,
+    drop_frames_until: Option<Instant>,
     served: u64,
     dropped_old: u64,
     dropped_big: u64,
@@ -264,8 +265,12 @@ pub fn push_inbound(from: PeerId, ptype: u32, data: Vec<u8>) {
     let Ok(mut g) = INBOXES[i].lock() else { return };
     let ib = g.get_or_insert_with(Inbox::default);
     ib.received += 1;
+    let now = Instant::now();
+    if should_drop_frame_during_throw(ptype, ib.drop_frames_until, now) {
+        ib.dropped_old += 1;
+        return;
+    }
     if ptype == PTYPE_FRAME {
-        let now = Instant::now();
         if let Some(t) = ib.last_frame_at {
             let ms = (now.duration_since(t).as_secs_f32() * 1000.0).clamp(5.0, 300.0);
             ib.frame_interval_ms = if ib.frame_interval_ms <= 0.0 { ms } else { ib.frame_interval_ms * 0.95 + ms * 0.05 };
@@ -294,6 +299,36 @@ fn clear_inbox(i: usize) {
 fn clear_inboxes() {
     for i in 0..MAX_PLAYERS {
         clear_inbox(i);
+    }
+}
+
+/// Suppress late-arriving in-flight UDP pre-throw frames right after `on_remote_throw`.
+const THROW_FRAME_HOLDOFF: Duration = Duration::from_millis(250);
+
+/// Pure check: drop inbound `PTYPE_FRAME` packets during the short post-throw holdoff so
+/// stale in-flight UDP pose packets cannot overwrite `0x7FAB00`'s paired animation.
+fn should_drop_frame_during_throw(ptype: u32, drop_until: Option<Instant>, now: Instant) -> bool {
+    ptype == PTYPE_FRAME && drop_until.is_some_and(|u| now < u)
+}
+
+/// Drops buffered `PTYPE_FRAME` pose/position updates from before a deathblow/throw,
+/// clears `frame_released_at`, and arms `drop_frames_until` for `THROW_FRAME_HOLDOFF`.
+fn flush_pre_throw_frames(ib: &mut Inbox, now: Instant) -> usize {
+    let before = ib.packets.len();
+    ib.packets.retain(|(t, _)| *t != PTYPE_FRAME);
+    ib.frame_released_at = None;
+    ib.drop_frames_until = Some(now + THROW_FRAME_HOLDOFF);
+    before - ib.packets.len()
+}
+
+/// Releases `peer`'s native UpdateCoords pin and flushes pre-throw `PTYPE_FRAME` updates.
+/// Uses `try_lock` so game/receive threads never block waiting on an inbox lock.
+pub fn on_remote_throw(peer: PeerId) {
+    hook::clear_target(pin_slot(peer));
+    let i = peer.index();
+    if let Some(Ok(mut g)) = INBOXES.get(i).map(Mutex::try_lock) {
+        let ib = g.get_or_insert_with(Inbox::default);
+        flush_pre_throw_frames(ib, Instant::now());
     }
 }
 
@@ -945,6 +980,8 @@ impl Native {
         let r = self.remotes.remove(i);
         // The hook map and the pin let go before the chr does.
         self.publish_peers();
+        crate::pvp::clear_remote(peer);
+        crate::bossaggro::clear_remote(peer);
         if let Some(pin) = self.pins.get_mut(&peer) {
             pin.release(peer);
         }
@@ -1012,6 +1049,8 @@ impl Native {
             self.stale.push(r);
         }
         self.publish_peers();
+        crate::pvp::clear_all_remotes();
+        crate::bossaggro::clear_all_remotes();
         // puppet.rs clears every hook target at a world rebuild; the pins start over.
         for (peer, pin) in self.pins.iter_mut() {
             pin.release(*peer);
@@ -1374,6 +1413,8 @@ impl Native {
                 self.publish_peers();
                 release_pgd(r.pgd_idx);
                 if let Some(peer) = r.peer {
+                    crate::pvp::clear_remote(peer);
+                    crate::bossaggro::clear_remote(peer);
                     set_recv_active(peer.index(), false);
                     if let Some(pin) = self.pins.get_mut(&peer) {
                         pin.release(peer);
@@ -1562,7 +1603,7 @@ impl Native {
             if pin_released(in_window, node_throw, since) {
                 if !pin.in_throw {
                     pin.in_throw = true;
-                    log::line(&format!("native: peer {}'s remote in a throw, pin released for 4 s", peer.slot()));
+                    log::line(&format!("native: peer {}'s remote in a throw, pin released for 5 s", peer.slot()));
                 }
                 if !in_window && node_throw && !pin.extended_logged {
                     pin.extended_logged = true;
@@ -1952,6 +1993,27 @@ mod tests {
         // The time bits and the size stay.
         assert_eq!(list.len(), 32);
         assert!(list.chunks_exact(8).all(|e| e[..4] == [0x11, 0x22, 0x33, 0x44]));
+    }
+
+    #[test]
+    fn pre_throw_frame_flush_keeps_other_packets_and_resets_release() {
+        let now = Instant::now();
+        let mut ib = Inbox {
+            frame_released_at: Some(now),
+            ..Inbox::default()
+        };
+        ib.packets.push_back((PTYPE_FRAME, vec![1]));
+        ib.packets.push_back((37, vec![2]));
+        ib.packets.push_back((PTYPE_FRAME, vec![3]));
+        ib.packets.push_back((18, vec![4]));
+        assert_eq!(flush_pre_throw_frames(&mut ib, now), 2);
+        assert!(ib.frame_released_at.is_none());
+        let left: Vec<u32> = ib.packets.iter().map(|(t, _)| *t).collect();
+        assert_eq!(left, [37, 18]);
+
+        assert!(should_drop_frame_during_throw(PTYPE_FRAME, ib.drop_frames_until, now + Duration::from_millis(100)));
+        assert!(!should_drop_frame_during_throw(37, ib.drop_frames_until, now + Duration::from_millis(100)));
+        assert!(!should_drop_frame_during_throw(PTYPE_FRAME, ib.drop_frames_until, now + THROW_FRAME_HOLDOFF));
     }
 }
 

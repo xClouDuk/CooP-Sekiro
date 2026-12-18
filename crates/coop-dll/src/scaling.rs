@@ -43,27 +43,35 @@ pub struct ScaleCfg {
     /// The host's `death_debuffs` (v8.31: the host decides it for everyone). `None` = an old
     /// body without it: the receiver keeps its own setting.
     pub debuffs: Option<bool>,
+    /// The host's `boss_aggro_type` (byte 10): `0 = default`, `1 = dps`, `2 = closest`,
+    /// `3 = random`. `None` = an older body without it (defaults to `Default`).
+    pub boss_aggro: Option<u8>,
 }
 
 impl ScaleCfg {
-    /// 8 bytes of percentages, the player count, then the death-debuff flag (10th byte).
+    /// 8 bytes of percentages, the player count, then the death-debuff flag (10th byte) and
+    /// boss aggro type (11th byte).
     pub fn encode(&self) -> Vec<u8> {
         let mut out: Vec<u8> =
             [self.enemy_hp, self.enemy_posture, self.boss_hp, self.boss_posture].iter().flat_map(|v| v.to_le_bytes()).collect();
         out.push(self.players);
-        if let Some(d) = self.debuffs {
-            out.push(d as u8);
+        if self.debuffs.is_some() || self.boss_aggro.is_some() {
+            out.push(self.debuffs.unwrap_or(true) as u8);
+        }
+        if let Some(a) = self.boss_aggro {
+            out.push(a.min(crate::tuning::BOSS_AGGRO_RANDOM));
         }
         out
     }
 
     /// A body without the count (an 8-byte config) counts two players, as it meant before;
-    /// a 9-byte body has no debuff flag (`None`).
+    /// a 9-byte body has no debuff flag (`None`); a <=10-byte body has no boss aggro type (`None`).
     pub fn decode(b: &[u8]) -> Option<Self> {
         let v = |i: usize| b.get(i * 2..i * 2 + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
         let players = b.get(8).copied().unwrap_or(2).clamp(1, crate::peers::MAX_PLAYERS as u8);
         let debuffs = b.get(9).map(|&x| x != 0);
-        Some(Self { enemy_hp: v(0)?, enemy_posture: v(1)?, boss_hp: v(2)?, boss_posture: v(3)?, players, debuffs })
+        let boss_aggro = b.get(10).map(|&x| x.min(crate::tuning::BOSS_AGGRO_RANDOM));
+        Some(Self { enemy_hp: v(0)?, enemy_posture: v(1)?, boss_hp: v(2)?, boss_posture: v(3)?, players, debuffs, boss_aggro })
     }
 }
 
@@ -169,7 +177,9 @@ impl Scaling {
             if npc_hp <= 0 {
                 continue;
             }
-            let boss = read::<i8>(row + NPC_DEATHBLOWS).is_some_and(|n| n >= 2) || bosses.contains(&entity);
+            let boss = read::<i8>(row + NPC_DEATHBLOWS).is_some_and(|n| n >= 2)
+                || crate::bosses::is_boss_or_miniboss_entity(entity)
+                || bosses.contains(&entity);
             let (p_hp, p_po) = match cfg {
                 Some(c) if boss => (c.boss_hp as i32, c.boss_posture as i32),
                 Some(c) => (c.enemy_hp as i32, c.enemy_posture as i32),
@@ -379,7 +389,7 @@ mod tests {
 
     #[test]
     fn config_round_trip_with_the_player_count() {
-        let c = ScaleCfg { enemy_hp: 60, enemy_posture: 150, boss_hp: 60, boss_posture: 80, players: 4, debuffs: None };
+        let c = ScaleCfg { enemy_hp: 60, enemy_posture: 150, boss_hp: 60, boss_posture: 80, players: 4, debuffs: None, boss_aggro: None };
         assert_eq!(ScaleCfg::decode(&c.encode()), Some(c));
         assert_eq!(c.encode().len(), 9);
         // 10 bytes: the host's death-debuff flag rides along; an old decoder ignores the byte.
@@ -389,6 +399,14 @@ mod tests {
             assert_eq!(body.len(), 10);
             assert_eq!(ScaleCfg::decode(&body), Some(c10));
             assert_eq!(ScaleCfg::decode(&body[..9]).map(|d| d.debuffs), Some(None));
+        }
+        // 11 bytes: host's boss_aggro_type rides along.
+        for aggro in 0..=3u8 {
+            let c11 = ScaleCfg { debuffs: Some(true), boss_aggro: Some(aggro), ..c };
+            let body = c11.encode();
+            assert_eq!(body.len(), 11);
+            assert_eq!(ScaleCfg::decode(&body), Some(c11));
+            assert_eq!(ScaleCfg::decode(&body[..10]).map(|d| d.boss_aggro), Some(None));
         }
         // An 8-byte body (no count) means two players.
         let old = &c.encode()[..8];

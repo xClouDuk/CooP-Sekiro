@@ -501,7 +501,7 @@ impl Enemies {
             // `known` is up to RESCAN_EVERY old: a character that despawned
             // meanwhile reads as garbage. Never send that to the client.
             let Some(pos) = chr.position().filter(|&p| game::sane_pos(p)) else { continue };
-            let boss = crate::bosses::encounter_of(id).is_some() || boss_like_lives(chr);
+            let boss = crate::bosses::is_boss_or_miniboss_entity(id) || boss_like_lives(chr);
             let near = boss
                 || game::distance(pos, me) <= SYNC_RADIUS_M
                 || peer_pos.iter().any(|&f| game::distance(pos, f) <= SYNC_RADIUS_M);
@@ -556,7 +556,7 @@ impl Enemies {
         let st = &mut self.netai_stats;
         for &(id, chr) in &self.known {
             let Some(pos) = chr.position().filter(|&p| game::sane_pos(p)) else { continue };
-            let boss = crate::bosses::encounter_of(id).is_some() || boss_like_lives(chr);
+            let boss = crate::bosses::is_boss_or_miniboss_entity(id) || boss_like_lives(chr);
             let dist = peer_pos.iter().fold(game::distance(pos, me), |d, &f| d.min(game::distance(pos, f)));
             if !boss && dist > SYNC_RADIUS_M {
                 continue;
@@ -1205,8 +1205,9 @@ impl Enemies {
             return Some(s);
         }
         let used: Vec<usize> = self.slots.values().copied().collect();
-        // The top slots belong to the native remotes' position pins (native.rs, one per peer).
-        let free = (1..crate::native::PIN_SLOT_BASE).find(|s| !used.contains(s))?;
+        // The top slots belong to the native remotes' position pins (native.rs) and the
+        // 4 reserved boss snap slots directly below them (`bossrules::BOSS_SNAP_SLOT_BASE`).
+        let free = (1..crate::bossrules::BOSS_SNAP_SLOT_BASE).find(|s| !used.contains(s))?;
         self.slots.insert(id, free);
         Some(free)
     }
@@ -1405,13 +1406,13 @@ pub static STEALTH_WINDOW_M: std::sync::atomic::AtomicU32 = std::sync::atomic::A
 pub const SERPENT_CHAR_ID: i32 = 5010;
 /// Plunging deathblow: at least this far above the enemy, at most `PLUNGE_MAX_ABOVE_M`.
 const PLUNGE_ABOVE_M: f32 = 2.0;
-const PLUNGE_MAX_ABOVE_M: f32 = 25.0;
+const PLUNGE_MAX_ABOVE_M: f32 = 30.0;
 /// Sunken Valley Cavern beam sits higher above the Great Serpent's root than 25 m.
 pub const PLUNGE_MAX_ABOVE_M_SERPENT: f32 = 38.0;
 /// Plunge approaches count within at most this horizontal distance.
 const PLUNGE_MAX_HORIZ_M: f32 = 12.0;
 /// Ashina Outskirts palanquin eye-stab / scripted approach distance to the Great Serpent.
-pub const SERPENT_EVENT_CLAIM_M: f32 = 12.0;
+pub const SERPENT_EVENT_CLAIM_M: f32 = 45.0;
 /// Once handed off, the enemy stays on our AI this long after the approach ended
 /// (a patrol turning round must not flap it between the two AIs).
 const STEALTH_LINGER: Duration = Duration::from_millis(3000);
@@ -1420,8 +1421,32 @@ const STEALTH_HOLD_EXTRA_M: f32 = 5.0;
 /// Native session: a claim is dropped this long after the approach ended.
 const CLAIM_LINGER: Duration = Duration::from_millis(3000);
 
+/// Untouched non-table miniboss (2+ lives or known 1-orb miniboss, full HP, full posture,
+/// no active boss gauge). Allows joiners to claim local AI during stealth/plunge approach.
+#[allow(clippy::too_many_arguments)]
+pub fn unengaged_miniboss_with_single(
+    table_boss: bool,
+    is_gauge: bool,
+    single_life_miniboss: bool,
+    lives0: i32,
+    lives: i32,
+    hp: i32,
+    max_hp: i32,
+    posture: i32,
+    max_posture: i32,
+) -> bool {
+    !table_boss
+        && !is_gauge
+        && ((lives0 >= 2 && lives >= lives0) || single_life_miniboss)
+        && max_hp > 0
+        && hp >= max_hp
+        && (max_posture <= 0 || posture >= max_posture)
+}
+
 /// Untouched non-table miniboss (2+ lives, full HP, full posture, no active boss gauge).
 /// Allows joiners to claim local AI during stealth/plunge approach (e.g. 2nd General 1100301).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn unengaged_miniboss(
     table_boss: bool,
     is_gauge: bool,
@@ -1432,13 +1457,7 @@ pub fn unengaged_miniboss(
     posture: i32,
     max_posture: i32,
 ) -> bool {
-    !table_boss
-        && !is_gauge
-        && lives0 >= 2
-        && lives >= lives0
-        && max_hp > 0
-        && hp >= max_hp
-        && (max_posture <= 0 || posture >= max_posture)
+    unengaged_miniboss_with_single(table_boss, is_gauge, false, lives0, lives, hp, max_hp, posture, max_posture)
 }
 
 /// Player approaching the Great Serpent (`c5010`): close by (Ashina Outskirts palanquin)
@@ -1493,14 +1512,16 @@ fn boss_like_lives(chr: Chr) -> bool {
 
 /// Reads whether `chr` is currently an untouched non-table miniboss eligible for stealth handoff.
 pub(crate) fn is_unengaged_miniboss_chr(chr: Chr, gauge: Option<i32>) -> bool {
-    let table_boss = chr.entity_id().is_some_and(|e| crate::bosses::encounter_of(e).is_some());
-    let is_gauge = gauge.is_some() && chr.entity_id() == gauge;
+    let entity = chr.entity_id();
+    let table_boss = entity.is_some_and(|e| crate::bosses::encounter_of(e).is_some());
+    let is_gauge = gauge.is_some() && entity == gauge;
+    let single_life_miniboss = entity.is_some_and(crate::bosses::is_known_single_life_miniboss);
     let lives0 = crate::livesync::lives0_of(chr);
     let Some((data, hp, max_hp, max_posture, lives)) = crate::livesync::read_data(chr) else {
         return false;
     };
     let posture = crate::livesync::read_posture(data).unwrap_or(max_posture);
-    unengaged_miniboss(table_boss, is_gauge, lives0, lives, hp, max_hp, posture, max_posture)
+    unengaged_miniboss_with_single(table_boss, is_gauge, single_life_miniboss, lives0, lives, hp, max_hp, posture, max_posture)
 }
 
 /// Another living player stands within `FIGHT_NEAR_M` of an enemy at `ep`: it is in a
@@ -1564,7 +1585,8 @@ impl Enemies {
             let is_boss = approach.is_some()
                 && (crate::bosses::encounter_of(id).is_some()
                     || gauge == Some(id)
-                    || (boss_like_lives(chr) && !is_unengaged_miniboss_chr(chr, gauge)));
+                    || ((boss_like_lives(chr) || crate::bosses::is_known_single_life_miniboss(id))
+                        && !is_unengaged_miniboss_chr(chr, gauge)));
             approach.map(|(r, _)| r).filter(|r| boss_handoff_allowed(is_boss, r))
         };
         let old_rule = stealth_window_m() <= 0.0;
@@ -1647,16 +1669,19 @@ impl Enemies {
             let is_serpent = chr.character_id() == Some(SERPENT_CHAR_ID);
             if !is_serpent {
                 // Main table bosses and already-engaged / damaged minibosses stay off stealth
-                // claims; untouched open-world minibosses (e.g. 2nd General 1100301) are allowed
-                // so joiners can perform the opening stealth/plunge deathblow.
-                let boss_blocked = gauge == Some(id)
-                    || crate::bosses::encounter_of(id).is_some()
-                    || (boss_like_lives(chr) && !is_unengaged_miniboss_chr(chr, gauge));
+                // claims; Folding Screen Monkeys (2000801..=2000804) and untouched open-world
+                // minibosses (e.g. 2nd General 1100301) are allowed so joiners can perform
+                // stealth/plunge deathblows.
+                let boss_blocked = !crate::bosses::is_stealth_boss_member(id)
+                    && (gauge == Some(id)
+                        || crate::bosses::encounter_of(id).is_some()
+                        || ((boss_like_lives(chr) || crate::bosses::is_known_single_life_miniboss(id))
+                            && !is_unengaged_miniboss_chr(chr, gauge)));
                 if boss_blocked {
                     continue;
                 }
             }
-            if fought_by_another(ep, others) {
+            if !is_serpent && fought_by_another(ep, others) {
                 continue;
             }
             let holding = self.claims.contains_key(&id);
@@ -1944,11 +1969,12 @@ mod tests {
         assert_eq!(approach_kind([8.0, 0.0, -0.5], f, 15.0, false), None);
         assert_eq!(approach_kind([8.0, 0.0, -0.5], f, 15.0, true), Some("behind"));
         assert_eq!(approach_kind([0.0, 0.0, -19.0], f, 15.0, true), Some("behind"));
-        // From above (a roof, a branch): any direction, 2..25 m up, within 12 m.
+        // From above (a roof, a branch): any direction, 2..30 m up, within 12 m.
         assert_eq!(approach_kind([3.0, 6.0, 3.0], f, 15.0, false), Some("above"));
+        assert_eq!(approach_kind([0.0, 29.0, 0.0], f, 15.0, false), Some("above"));
         assert_eq!(approach_kind([0.0, 1.0, 3.0], f, 15.0, false), None);
         assert_eq!(approach_kind([13.0, 6.0, 0.0], f, 15.0, false), None);
-        assert_eq!(approach_kind([0.0, 30.0, 0.0], f, 15.0, false), None);
+        assert_eq!(approach_kind([0.0, 35.0, 0.0], f, 15.0, false), None);
         // Facing not learned yet: only the plunge test works.
         assert_eq!(approach_kind([0.0, 0.0, -3.0], None, 15.0, false), None);
         // Old rule (0): 5 m behind only, no plunge.
@@ -1966,17 +1992,22 @@ mod tests {
         assert!(!unengaged_miniboss(false, false, 2, 2, 999, 1000, 500, 500), "damaged HP");
         assert!(!unengaged_miniboss(false, false, 2, 2, 1000, 1000, 490, 500), "damaged posture");
         assert!(!unengaged_miniboss(false, false, 1, 1, 500, 500, 200, 200), "normal 1-life enemy");
+        // Known 1-orb minibosses (lives0 == 1 reads lives == 0) allow stealth until damaged/gauged.
+        assert!(unengaged_miniboss_with_single(false, false, true, 1, 0, 1000, 1000, 500, 500));
+        assert!(!unengaged_miniboss_with_single(false, false, true, 1, 0, 999, 1000, 500, 500));
+        assert!(!unengaged_miniboss_with_single(false, true, true, 1, 0, 1000, 1000, 500, 500));
     }
 
     #[test]
     fn serpent_approach_covers_palanquin_and_cavern_plunge() {
         let ep = [0.0, 0.0, 0.0];
-        // Close eye-stab (palanquin)
+        // Close eye-stab & approach in Ashina Outskirts palanquin (within SERPENT_EVENT_CLAIM_M = 45 m)
         assert!(serpent_approach([6.0, 1.5, 4.0], ep));
-        assert!(!serpent_approach([15.0, 0.0, 0.0], ep));
-        // Sunken Valley wooden beam plunge (up to 38 m above)
+        assert!(serpent_approach([15.0, 0.0, 0.0], ep));
+        assert!(!serpent_approach([50.0, 0.0, 0.0], ep));
+        // Sunken Valley wooden beam plunge (up to 38 m above) & beyond claim/plunge bounds
         assert!(serpent_approach([5.0, 34.0, 5.0], ep));
-        assert!(!serpent_approach([5.0, 40.0, 5.0], ep));
-        assert!(!serpent_approach([25.0, 34.0, 0.0], ep));
+        assert!(!serpent_approach([5.0, 46.0, 5.0], ep));
+        assert!(!serpent_approach([50.0, 34.0, 0.0], ep));
     }
 }

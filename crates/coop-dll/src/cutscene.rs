@@ -15,7 +15,7 @@
 //!   of the world in the same block (`Tracker`). A cutscene that ends in another block moved us
 //!   on purpose and is never undone (1.0.6: tutorial Genichiro -> the temple fell into the void).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::game::{self, Chr, module_base, read, read_ptr};
@@ -46,6 +46,16 @@ const PIN_FRAMES: u32 = 30;
 
 /// Another player (any peer's latest snapshot) is in a cutscene; set by `tick` every frame.
 static PEERS_IN: AtomicBool = AtomicBool::new(false);
+/// Suppresses `Why::Fell` cutscene re-placement until this `game::now_ms()` timestamp
+/// (e.g., after dream/illusion boss defeats like Folding Screen Monkeys -> Inner Sanctum).
+static SUPPRESS_FELL_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Suppresses `Why::Fell` cutscene re-placement for `dur` (used when an illusion/dream boss
+/// defeat intentionally warps players within the same map block).
+pub fn suppress_fell_for(dur: Duration) {
+    let until = game::now_ms().saturating_add(dur.as_millis() as u64);
+    SUPPRESS_FELL_UNTIL_MS.store(until, Ordering::Release);
+}
 
 /// The three words of the remo manager that decide the state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -115,6 +125,8 @@ pub struct Sample<'a> {
     pub peers: &'a [(i32, [f32; 3])],
     /// At least one other player is in the session (solo: the tracker never moves anybody).
     pub connected: bool,
+    /// Suppress `Why::Fell` (illusion/dream boss transition warp in same block).
+    pub suppress_fell: bool,
 }
 
 /// Why the player is put back.
@@ -170,14 +182,27 @@ struct After {
 /// tutorial Genichiro's cutscene ends at the Dilapidated Temple without a loading screen, the
 /// old "block nobody is in" rule wrote the Reservoir start into the temple map and the player
 /// fell into the void 33 s later. The start's coordinates mean nothing in another block.
+#[cfg(test)]
 pub fn decide(start: &Start, pos: [f32; 3], block: i32, connected: bool, near_peer: bool, latch_rose: bool) -> Option<Why> {
+    decide_with_suppress(start, pos, block, connected, near_peer, latch_rose, false)
+}
+
+pub fn decide_with_suppress(
+    start: &Start,
+    pos: [f32; 3],
+    block: i32,
+    connected: bool,
+    near_peer: bool,
+    latch_rose: bool,
+    suppress_fell: bool,
+) -> Option<Why> {
     if !connected || block != start.block {
         return None;
     }
     if latch_rose {
         return Some(Why::Death);
     }
-    if !near_peer && pos[1] < start.pos[1] - FELL_M {
+    if !suppress_fell && !near_peer && pos[1] < start.pos[1] - FELL_M {
         return Some(Why::Fell);
     }
     None
@@ -235,7 +260,7 @@ impl Tracker {
                 match (s.pos, s.block) {
                     (Some(pos), Some(block)) => {
                         let near = s.peers.iter().any(|&(b, p)| b == block && game::distance(p, pos) <= PEER_NEAR_M);
-                        decide(&a.start, pos, block, s.connected, near, latch_rose)
+                        decide_with_suppress(&a.start, pos, block, s.connected, near, latch_rose, s.suppress_fell)
                     }
                     // Where we are is unknown: the start may be in another block, leave it.
                     _ => None,
@@ -323,6 +348,7 @@ impl Cutscene {
             latch: read::<u32>(module_base() + DEAD_LATCH_RVA).unwrap_or(0) != 0,
             peers: &peers,
             connected: !f.peers.is_empty(),
+            suppress_fell: game::now_ms() < SUPPRESS_FELL_UNTIL_MS.load(Ordering::Acquire),
         });
         if let Some(id) = out.started {
             log::line(&format!("cutscene: start id {}", id.map_or("?".to_owned(), |i| i.to_string())));
@@ -380,7 +406,7 @@ mod tests {
 
     /// A co-op sample (another player connected, visible or not).
     fn sample(now: Instant, active: bool, pos: [f32; 3], block: i32, latch: bool, peers: &[(i32, [f32; 3])]) -> Sample<'_> {
-        Sample { now, active, id: Some(7), pos: Some(pos), angle: 0.5, block: Some(block), latch, peers, connected: true }
+        Sample { now, active, id: Some(7), pos: Some(pos), angle: 0.5, block: Some(block), latch, peers, connected: true, suppress_fell: false }
     }
 
     fn solo(now: Instant, active: bool, pos: [f32; 3], block: i32, latch: bool) -> Sample<'static> {
@@ -530,5 +556,18 @@ mod tests {
         assert_eq!(t, t0 + Duration::from_millis(16));
         pause(&mut t, Duration::from_secs(30));
         assert_eq!(t, t0 + Duration::from_millis(1016));
+    }
+
+    #[test]
+    fn suppress_fell_blocks_same_block_height_reset_but_keeps_death_latch() {
+        let start = Start { pos: [100.0, 50.0, 0.0], angle: 0.0, block: 11 };
+        assert_eq!(
+            decide_with_suppress(&start, [100.0, 10.0, 0.0], 11, true, false, false, true),
+            None
+        );
+        assert_eq!(
+            decide_with_suppress(&start, [100.0, 10.0, 0.0], 11, true, false, true, true),
+            Some(Why::Death)
+        );
     }
 }

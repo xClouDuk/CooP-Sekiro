@@ -552,7 +552,12 @@ fn open_if_closed(s: &mut State, d: &Door, why: &str) -> bool {
 }
 
 fn add_candidate(s: &mut State, id: u32, why: &str) {
-    if s.door_flags.contains(&id) || s.non_door_flags.contains(&id) || s.candidates.len() >= 512 || !s.candidates.insert(id) {
+    if crate::idols::is_grayout_flag(id)
+        || s.door_flags.contains(&id)
+        || s.non_door_flags.contains(&id)
+        || s.candidates.len() >= 512
+        || !s.candidates.insert(id)
+    {
         return;
     }
     s.friend_on.insert(id);
@@ -561,7 +566,7 @@ fn add_candidate(s: &mut State, id: u32, why: &str) {
 
 /// world.rs: a friend's flag was applied here.
 pub fn friend_flag(id: u32, on: bool) {
-    if !on || !map_flag(id) {
+    if !on || !map_flag(id) || crate::idols::is_grayout_flag(id) {
         return;
     }
     let now = Instant::now();
@@ -586,6 +591,9 @@ pub fn friend_flag(id: u32, on: bool) {
 /// flag the friend opened this session, and our ObjAct toggle just closed it (guard 2):
 /// the caller writes it back on quietly.
 pub fn keep_open(id: u32) -> bool {
+    if crate::idols::is_grayout_flag(id) {
+        return false;
+    }
     let now = Instant::now();
     let quiet = rest_quiet(now);
     with(|s| {
@@ -602,7 +610,7 @@ pub fn keep_open(id: u32) -> bool {
 /// world.rs `apply_flag`, a friend's value for `id`: true = it is an OFF for a known door
 /// flag that is ON here (guard 3): the caller drops it (and tells the friend it is on).
 pub fn ignore_friend_off(id: u32, on: bool) -> bool {
-    if on || !map_flag(id) {
+    if on || !map_flag(id) || crate::idols::is_grayout_flag(id) {
         return false;
     }
     let now = Instant::now();

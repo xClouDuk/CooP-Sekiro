@@ -1466,6 +1466,108 @@ fn clear_queues() {
             q.clear();
         }
     }
+    clear_enemy_targets();
+}
+
+static SENT_TARGETS: Mutex<Option<HashMap<u16, u8>>> = Mutex::new(None);
+static REMOTE_TARGETS: Mutex<Option<HashMap<u16, u8>>> = Mutex::new(None);
+
+fn clear_enemy_targets() {
+    if let Ok(mut g) = SENT_TARGETS.lock()
+        && let Some(m) = g.as_mut()
+    {
+        m.clear();
+    }
+    if let Ok(mut g) = REMOTE_TARGETS.lock()
+        && let Some(m) = g.as_mut()
+    {
+        m.clear();
+    }
+}
+
+/// Pure: maps a local player netId (from either `chr+0x78` or `0xA4CE60`) to its session slot.
+fn resolve_player_slot(raw_nid: u16, map_a: &PnetMap, map_b: &PnetMap) -> Option<u8> {
+    if raw_nid == NO_NET_ID {
+        return None;
+    }
+    map_a
+        .iter()
+        .position(|&m| m == raw_nid)
+        .or_else(|| map_b.iter().position(|&m| m == raw_nid))
+        .map(|s| s as u8)
+}
+
+/// Pure: maps a wire session slot back to this machine's local player/remote netId.
+fn map_target_slot_to_local(slot: u8, local_map: &PnetMap) -> Option<u16> {
+    let idx = slot as usize;
+    (idx < SLOTS && local_map[idx] != NO_NET_ID).then_some(local_map[idx])
+}
+
+/// world.rs (`EV_ENEMY_TARGET`): records the owner's current player-target slot for `enemy_nid`.
+pub fn on_enemy_target_event(enemy_nid: u16, slot: u8) {
+    if let Ok(mut g) = REMOTE_TARGETS.lock() {
+        let map = g.get_or_insert_with(HashMap::new);
+        if (slot as usize) < SLOTS {
+            map.insert(enemy_nid, slot);
+        } else {
+            map.remove(&enemy_nid);
+        }
+    }
+}
+
+/// Keeps `WorldChrMan+0x630` / `NetAIManipulator` player targets translated across session
+/// slots so ranged attacks and projectiles from host-driven bosses (e.g. Genichiro's bow) aim
+/// at the same player on joiners instead of inverting `0xA000` to the local player.
+pub fn sync_enemy_targets(net: &mut crate::net::Net) {
+    if !OWNS_ENEMIES.load(Ordering::Relaxed) {
+        return;
+    }
+    let map_a = pnet_map(false);
+    let map_b = pnet_map(true);
+    for chr in enemy_chrs() {
+        let Some(nid) = crate::netai::net_id(chr) else { continue };
+        match crate::netai::active_kind(chr) {
+            1 => {
+                // ComAI locally owns this enemy: publish player target changes by slot.
+                let slot = crate::netai::read_behavior_target(nid)
+                    .and_then(|(mode, raw)| (mode == crate::netai::TARGET_CHR).then(|| resolve_player_slot(raw, &map_a, &map_b)).flatten());
+                if let Ok(mut g) = SENT_TARGETS.lock() {
+                    let sent = g.get_or_insert_with(HashMap::new);
+                    match slot {
+                        Some(s) => {
+                            if sent.get(&nid).copied() != Some(s) {
+                                sent.insert(nid, s);
+                                net.send_event(crate::world::EV_ENEMY_TARGET, nid as i32, s as i32);
+                            }
+                        }
+                        None => {
+                            if sent.get(&nid).is_some_and(|&s| s != 0xFF) {
+                                sent.insert(nid, 0xFF);
+                                net.send_event(crate::world::EV_ENEMY_TARGET, nid as i32, 0xFF);
+                            }
+                        }
+                    }
+                }
+            }
+            0 => {
+                // NetAI remote-driven: rewrite pending behavior record + manipulator target to our local netId for that slot.
+                let remote_slot = REMOTE_TARGETS.lock().ok().and_then(|g| g.as_ref()?.get(&nid).copied());
+                if let Some(slot) = remote_slot {
+                    let want = map_target_slot_to_local(slot, &map_a);
+                    crate::netai::rewrite_pending_behavior_target(nid, want);
+                    match want {
+                        Some(t) => {
+                            let _ = crate::netai::write_manip_target_chr(chr, t);
+                        }
+                        None => {
+                            let _ = crate::netai::write_manip_target_none(chr);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A peer that left alone: what it sent and the game has not taken yet goes.
@@ -1585,6 +1687,11 @@ fn serve(t: u32, buf: *mut u8, cap: u32) -> i32 {
                 bump(&PNET_DROP, t);
                 continue;
             }
+            if !crate::pvp::allow_pvp_packet(t as u8, &p, ME.load(Ordering::Relaxed), false) {
+                bump(&DROP, t);
+                continue;
+            }
+            crate::bossaggro::on_damage_packet(t as u8, &p, crate::game::now_ms());
             pnet_from_wire(&mut p, t as u8, &map);
         }
         evidence("rx", t as u8, &p);
@@ -1861,6 +1968,11 @@ fn route_send(t: u32, data: *const u8, size: u32, dst: Dst) -> bool {
         pnet_to_wire(&mut v, t as u8, &pnet_map(false));
         pnet_to_wire(&mut v, t as u8, &pnet_map(true));
     }
+    if !crate::pvp::allow_pvp_packet(t as u8, &v, ME.load(Ordering::Relaxed), true) {
+        bump(&DROP, t);
+        return true;
+    }
+    crate::bossaggro::on_damage_packet(t as u8, &v, crate::game::now_ms());
     evidence("tx", t as u8, &v);
     if t == T_THROW as u32 {
         note_throw(&v, true, 0);
@@ -2477,7 +2589,13 @@ fn make_due(off: usize) -> bool {
 fn owned_ids() -> Vec<u16> {
     let Some(w) = wcm() else { return Vec::new() };
     let owned: extern "C" fn(usize, u16) -> u8 = unsafe { std::mem::transmute(module_base() + OWNED_HERE_RVA) };
-    let mut v: Vec<u16> = enemies().into_iter().filter_map(netai::net_id).filter(|&n| owned(w, n) != 0).collect();
+    let mut v: Vec<u16> = enemies()
+        .into_iter()
+        .filter(|&c| c.character_id() != Some(crate::enemies::SERPENT_CHAR_ID))
+        .filter(|&c| !c.entity_id().is_some_and(crate::bosses::dormant_phase_now))
+        .filter_map(netai::net_id)
+        .filter(|&n| owned(w, n) != 0)
+        .collect();
     v.sort_unstable();
     v.dedup();
     v.truncate(MAX_OWNED);
@@ -3047,6 +3165,43 @@ pub(crate) mod ownfill {
     static SPECTATE_YIELD: AtomicBool = AtomicBool::new(false);
     static BITS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
 
+    struct AtomicNetSet {
+        any: AtomicBool,
+        bits: [AtomicU64; 1024],
+    }
+
+    impl AtomicNetSet {
+        const fn new() -> Self {
+            Self { any: AtomicBool::new(false), bits: [const { AtomicU64::new(0) }; 1024] }
+        }
+
+        fn contains(&self, n: u16) -> bool {
+            let (i, m) = bit(n);
+            self.any.load(Ordering::Relaxed) && self.bits[i].load(Ordering::Relaxed) & m != 0
+        }
+
+        fn set(&self, n: u16, on: bool) {
+            let (i, m) = bit(n);
+            if on {
+                self.bits[i].fetch_or(m, Ordering::Relaxed);
+                self.any.store(true, Ordering::Release);
+            } else {
+                self.bits[i].fetch_and(!m, Ordering::Relaxed);
+            }
+        }
+
+        fn clear(&self) {
+            self.any.store(false, Ordering::Release);
+            for b in &self.bits {
+                b.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    static SERPENT: AtomicNetSet = AtomicNetSet::new();
+    static DB_TAKE: AtomicNetSet = AtomicNetSet::new();
+    static DB_YIELD: AtomicNetSet = AtomicNetSet::new();
+
     pub fn set_spectate_yield(on: bool) {
         SPECTATE_YIELD.store(on, Ordering::Release);
     }
@@ -3090,20 +3245,81 @@ pub(crate) mod ownfill {
         }
     }
 
+    pub fn is_serpent_net(n: u16) -> bool {
+        SERPENT.contains(n)
+    }
+
+    pub fn set_serpent_net(n: u16, on: bool) {
+        SERPENT.set(n, on);
+    }
+
+    pub fn set_db_take(n: u16, on: bool) {
+        DB_TAKE.set(n, on);
+    }
+
+    pub fn set_db_yield(n: u16, on: bool) {
+        DB_YIELD.set(n, on);
+    }
+
+    pub fn clear_db_all() {
+        DB_TAKE.clear();
+        DB_YIELD.clear();
+    }
+
     pub fn clear_all() {
         ANY.store(false, Ordering::Release);
         for b in &BITS {
             b.store(0, Ordering::Relaxed);
         }
+        SERPENT.clear();
+        DB_TAKE.clear();
+        DB_YIELD.clear();
+    }
+
+    /// Pure override decision for `IsOwnedHere` (`0xA4A650`). Returns `Some(0|1)` to short-circuit
+    /// or `None` to defer to the game's own ownership check.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn detour_decision(
+        spectate_yield: bool,
+        alive: bool,
+        n: u16,
+        is_player: bool,
+        is_serpent: bool,
+        db_take: bool,
+        db_yield: bool,
+        is_forced: bool,
+    ) -> Option<u8> {
+        if should_yield_owned_here(spectate_yield, alive, n, is_player) {
+            return Some(0);
+        }
+        if !alive {
+            return None;
+        }
+        if is_serpent {
+            return Some(1);
+        }
+        if db_yield {
+            return Some(0);
+        }
+        if db_take || is_forced {
+            return Some(1);
+        }
+        None
     }
 
     extern "C" fn detour(w: usize, n: u16) -> u8 {
         let alive = crate::mod_alive();
-        if should_yield_owned_here(SPECTATE_YIELD.load(Ordering::Acquire), alive, n, is_player_net(n)) {
-            return 0;
-        }
-        if forced(n) && alive {
-            return 1;
+        if let Some(v) = detour_decision(
+            SPECTATE_YIELD.load(Ordering::Acquire),
+            alive,
+            n,
+            is_player_net(n),
+            SERPENT.contains(n),
+            DB_TAKE.contains(n),
+            DB_YIELD.contains(n),
+            forced(n),
+        ) {
+            return v;
         }
         game_owned(w, n)
     }
@@ -3300,7 +3516,7 @@ pub(crate) mod ownfill {
             // were "claimed by both machines" through the game's own distribution (live
             // 2026-10-27, v8.50), as only table bosses were forced to the host.
             let is_boss = |c: Chr| {
-                c.entity_id().is_some_and(|e| crate::bosses::encounter_of(e).is_some())
+                c.entity_id().is_some_and(crate::bosses::is_boss_or_miniboss_entity)
                     || crate::livesync::multi_life(crate::livesync::lives0_of(c))
             };
             let yielded = if me == 0 {
@@ -3315,6 +3531,11 @@ pub(crate) mod ownfill {
             let mut alive_ids = HashMap::new();
             for c in enemies() {
                 let Some(n) = netai::net_id(c) else { continue };
+                let is_serpent = c.character_id() == Some(crate::enemies::SERPENT_CHAR_ID);
+                set_serpent_net(n, is_serpent);
+                if is_serpent || c.entity_id().is_some_and(crate::bosses::dormant_phase_now) {
+                    continue;
+                }
                 if c.hp().is_none_or(|hp| hp <= 0) {
                     continue;
                 }
@@ -3394,7 +3615,7 @@ pub(crate) mod ownfill {
                 self.diag_at.remove(&n);
                 if let Some((e, since, ..)) = self.ours.remove(&n) {
                     self.given += 1;
-                    let tag = if crate::bosses::encounter_of(e).is_some() { " (boss)" } else { "" };
+                    let tag = if crate::bosses::is_boss_or_miniboss_entity(e) { " (boss)" } else { "" };
                     if !tag.is_empty() {
                         let (d, pos, hp) = alive_ids.get(&n).map_or((f32::NAN, None, None), |&(c, p)| {
                             (my_pos.map_or(f32::NAN, |m| crate::game::distance(m, p)), Some(p), c.hp())
@@ -3429,6 +3650,9 @@ pub(crate) mod ownfill {
             if !me_down {
                 for (&n, &(c, p)) in &alive_ids {
                     let (d_me, ds) = dists(p);
+                    if dblock::peer_locked(n) {
+                        continue;
+                    }
                     let puppet = d_me <= 60.0 && crate::statelog::owner_team_state(c.0).is_some_and(|(_, on)| on);
                     if !puppet && self.cooldown.contains_key(&n) {
                         continue;
@@ -3489,11 +3713,12 @@ pub(crate) mod ownfill {
                     self.ours
                         .iter()
                         .filter(|&(n, v)| {
-                            let boss = crate::bosses::encounter_of(v.0).is_some()
+                            let boss = crate::bosses::is_boss_or_miniboss_entity(v.0)
                                 || alive_ids.get(n).is_some_and(|&(c, _)| is_boss(c));
-                            let yielded_now = yielded.binary_search(n).is_ok()
-                                && !dblock::our_lock_active(*n)
-                                && alive_ids.get(n).is_some_and(|&(c, _)| chr_is_client_yieldable_boss(c, gauge));
+                            let yielded_now = dblock::peer_locked(*n)
+                                || (yielded.binary_search(n).is_ok()
+                                    && !dblock::our_lock_active(*n)
+                                    && alive_ids.get(n).is_some_and(|&(c, _)| chr_is_client_yieldable_boss(c, gauge)));
                             boss && !yielded_now
                         })
                         .map(|(&n, _)| n)
@@ -3526,6 +3751,22 @@ pub(crate) mod ownfill {
             assert!(wanted(1, 8.0, &rivals));
             assert!(keep(1, 8.0, &rivals));
         }
+
+        #[test]
+        fn detour_decision_prioritizes_spectate_serpent_and_deathblow_handoff() {
+            // Spectate yield always beats serpent / db_take / forced for non-players.
+            assert_eq!(detour_decision(true, true, 0x0812, false, true, true, false, true), Some(0));
+            // Dead mod disables all overrides.
+            assert_eq!(detour_decision(false, false, 0x0812, false, true, true, false, true), None);
+            // Great Serpent stays locally owned regardless of forced/yield flags.
+            assert_eq!(detour_decision(false, true, 0x0812, false, true, false, true, false), Some(1));
+            // Peer's final-boss deathblow yields immediately even while host has forced=true.
+            assert_eq!(detour_decision(false, true, 0x0812, false, false, false, true, true), Some(0));
+            // Our final-boss deathblow claims immediately even without forced=true.
+            assert_eq!(detour_decision(false, true, 0x0812, false, false, true, false, false), Some(1));
+            // Normal enemy falls through when forced=false.
+            assert_eq!(detour_decision(false, true, 0x0812, false, false, false, false, false), None);
+        }
     }
 }
 
@@ -3554,10 +3795,14 @@ fn set_client_stealth_miniboss(mut v: Vec<u16>) {
 }
 
 /// Pure eligibility rule for temporarily yielding a host-forced boss/miniboss netId to a
-/// client's stealth or scripted-event claim: Great Serpent (`c5010`) or an untouched
-/// non-table miniboss (`enemies::unengaged_miniboss`). Main table bosses are never yielded.
+/// client's stealth or scripted-event claim: Great Serpent (`c5010`), Folding Screen Monkeys
+/// (`2000801..=2000804`), or an untouched non-table miniboss (`enemies::unengaged_miniboss`).
+/// Main combat table bosses are never yielded.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn is_client_yieldable_boss(
     table_boss: bool,
+    stealth_boss_member: bool,
+    single_life_miniboss: bool,
     char_id: Option<i32>,
     is_gauge: bool,
     lives0: i32,
@@ -3567,23 +3812,49 @@ pub(crate) fn is_client_yieldable_boss(
     posture: i32,
     max_posture: i32,
 ) -> bool {
-    char_id == Some(crate::enemies::SERPENT_CHAR_ID)
-        || crate::enemies::unengaged_miniboss(table_boss, is_gauge, lives0, lives, hp, max_hp, posture, max_posture)
+    stealth_boss_member
+        || char_id == Some(crate::enemies::SERPENT_CHAR_ID)
+        || crate::enemies::unengaged_miniboss_with_single(
+            table_boss,
+            is_gauge,
+            single_life_miniboss,
+            lives0,
+            lives,
+            hp,
+            max_hp,
+            posture,
+            max_posture,
+        )
 }
 
 fn chr_is_client_yieldable_boss(chr: Chr, gauge: Option<i32>) -> bool {
     let char_id = chr.character_id();
-    if char_id == Some(crate::enemies::SERPENT_CHAR_ID) {
-        return is_client_yieldable_boss(false, char_id, false, 1, 1, 1, 1, 0, 0);
+    let entity = chr.entity_id();
+    let stealth_boss_member = entity.is_some_and(crate::bosses::is_stealth_boss_member);
+    if stealth_boss_member || char_id == Some(crate::enemies::SERPENT_CHAR_ID) {
+        return is_client_yieldable_boss(false, stealth_boss_member, false, char_id, false, 1, 1, 1, 1, 0, 0);
     }
-    let table_boss = chr.entity_id().is_some_and(|e| crate::bosses::encounter_of(e).is_some());
-    let is_gauge = gauge.is_some() && chr.entity_id() == gauge;
+    let table_boss = entity.is_some_and(|e| crate::bosses::encounter_of(e).is_some());
+    let single_life_miniboss = entity.is_some_and(crate::bosses::is_known_single_life_miniboss);
+    let is_gauge = gauge.is_some() && entity == gauge;
     let lives0 = crate::livesync::lives0_of(chr);
     let Some((data, hp, max_hp, max_posture, lives)) = crate::livesync::read_data(chr) else {
         return false;
     };
     let posture = crate::livesync::read_posture(data).unwrap_or(max_posture);
-    is_client_yieldable_boss(table_boss, char_id, is_gauge, lives0, lives, hp, max_hp, posture, max_posture)
+    is_client_yieldable_boss(
+        table_boss,
+        false,
+        single_life_miniboss,
+        char_id,
+        is_gauge,
+        lives0,
+        lives,
+        hp,
+        max_hp,
+        posture,
+        max_posture,
+    )
 }
 
 /// The netIds a client may not keep: the contested / claimed ones (`base`) plus the
@@ -3638,7 +3909,7 @@ fn slot_pnets(slot: u8) -> [u16; 2] {
 /// A throw with a remote player (any peer's, here a native remote) as attacker or defender
 /// keeps that peer's native pin off this long: the game owns both characters' positions
 /// for the paired animation (native.rs `follow_peers`; v7.11 puppet.rs for the friend).
-const REMOTE_THROW_MS: u64 = 4000;
+const REMOTE_THROW_MS: u64 = 5000;
 /// Per slot: `now_ms` until which that slot's player (its remote here) is in a throw
 /// (0 = never). Our own slot is never set.
 static REMOTE_THROW_UNTIL: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
@@ -3677,6 +3948,25 @@ fn throw_remote_slots(sent: bool, attacker: Option<u16>, defender: u16, me: u8, 
     mask
 }
 
+/// Wire-form (`WIRE_SLOT | slot`) remote slots involved in a received `T_THROW`.
+fn throw_wire_remote_slots(d: &[u8], me: u8) -> u8 {
+    let Some(defender) = get_u16(d, THROW_DEFENDER) else { return 0 };
+    let attacker = get_u16(d, THROW_ATTACKER);
+    let empty = [[NO_NET_ID; 2]; SLOTS];
+    throw_remote_slots(true, attacker, defender, me, &empty)
+}
+
+/// Extends `REMOTE_THROW_UNTIL` and notifies `native` immediately to release the pin and
+/// flush pre-throw `PTYPE_FRAME` pose updates for every slot bit in `remotes`.
+fn release_remote_throw_pins(remotes: u8, now: u64) {
+    for (s, until) in REMOTE_THROW_UNTIL.iter().enumerate() {
+        if remotes & (1 << s) != 0 {
+            until.fetch_max(now + REMOTE_THROW_MS, Ordering::Relaxed);
+            crate::native::on_remote_throw(crate::net::PeerId(s as u8));
+        }
+    }
+}
+
 /// Send hook / serve (game threads): note the defender of a throw. Never blocks. `d` is
 /// the wire form when sent (our player = `WIRE_SLOT | ME`), ours when received from
 /// `origin`.
@@ -3692,11 +3982,7 @@ fn note_throw(d: &[u8], sent: bool, origin: u8) {
     let now = crate::game::now_ms();
     let pnets: [[u16; 2]; SLOTS] = std::array::from_fn(|s| slot_pnets(s as u8));
     let remotes = throw_remote_slots(sent, attacker, defender, me, &pnets);
-    for (s, until) in REMOTE_THROW_UNTIL.iter().enumerate() {
-        if remotes & (1 << s) != 0 {
-            until.store(now + REMOTE_THROW_MS, Ordering::Relaxed);
-        }
-    }
+    release_remote_throw_pins(remotes, now);
     // 2026-10-24: always logged (throws are rare) so the attacker field can be checked live.
     if THROW_EVIDENCE_LOGS.fetch_add(1, Ordering::Relaxed) < 200 {
         log::line(&format!(
@@ -4119,6 +4405,7 @@ pub(crate) mod dblock {
         }
         ANY.store(false, Ordering::Release);
         OUR_ANY.store(false, Ordering::Release);
+        ownfill::clear_db_all();
     }
 
     fn log_limited(s: String) {
@@ -4180,6 +4467,12 @@ pub(crate) mod dblock {
         }
     }
 
+    /// True when an incoming remote throw targets the Great Serpent (`c5010`), which stays
+    /// independent per machine so both players can perform its scripted deathblows.
+    pub fn should_drop_serpent_throw(is_serpent: bool) -> bool {
+        is_serpent
+    }
+
     /// A player's throw on an enemy in wire form: `(defender netId, throw id)` when the
     /// attacker is `slot`'s player (`WIRE_SLOT | slot`).
     pub fn player_throw_on_enemy(d: &[u8], slot: u8) -> Option<(u16, u16)> {
@@ -4195,15 +4488,24 @@ pub(crate) mod dblock {
             return;
         }
         let Some((n, id)) = player_throw_on_enemy(d, ME.load(Ordering::Relaxed)) else { return };
+        if ownfill::is_serpent_net(n) {
+            return;
+        }
         let now = crate::game::now_ms();
         let Ok(mut g) = TABLE.try_lock() else { return };
         match g.on_ours(n, now) {
             Ours::New => {
                 set_ours(n, true);
+                ownfill::set_db_take(n, true);
+                ownfill::set_db_yield(n, false);
                 OURS_NEW.fetch_add(1, Ordering::Relaxed);
                 log_limited(format!("deathblow: enemy {n:#x} locked by us (our throw {id}, {} s; the other players' attempts on it will not start)", LOCK_MS / 1000));
             }
-            Ours::Held => set_ours(n, true),
+            Ours::Held => {
+                set_ours(n, true);
+                ownfill::set_db_take(n, true);
+                ownfill::set_db_yield(n, false);
+            }
             Ours::PeerHolds(l) => {
                 MISSED.fetch_add(1, Ordering::Relaxed);
                 log_limited(format!(
@@ -4223,6 +4525,9 @@ pub(crate) mod dblock {
             return true;
         }
         let Some((n, id)) = player_throw_on_enemy(d, origin) else { return true };
+        if should_drop_serpent_throw(ownfill::is_serpent_net(n)) {
+            return false;
+        }
         let now = crate::game::now_ms();
         let host = ROLE_HOST.load(Ordering::Relaxed);
         // The link the packet came over: the host hears the client itself; a client hears
@@ -4245,10 +4550,16 @@ pub(crate) mod dblock {
         match d {
             Theirs::New => {
                 set_peer(n, true);
+                ownfill::set_db_take(n, false);
+                ownfill::set_db_yield(n, true);
                 PEERS_NEW.fetch_add(1, Ordering::Relaxed);
                 log_limited(format!("deathblow: enemy {n:#x} locked by peer {origin} (its throw {id}; ours on it cannot start for {} s)", LOCK_MS / 1000));
             }
-            Theirs::Held => set_peer(n, true),
+            Theirs::Held => {
+                set_peer(n, true);
+                ownfill::set_db_take(n, false);
+                ownfill::set_db_yield(n, true);
+            }
             Theirs::WeKeep { lead, tie } => {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
                 THROW_DROPS.fetch_add(1, Ordering::Relaxed);
@@ -4261,6 +4572,8 @@ pub(crate) mod dblock {
             Theirs::PeerFirst { lead, tie } => {
                 set_ours(n, false);
                 set_peer(n, true);
+                ownfill::set_db_take(n, false);
+                ownfill::set_db_yield(n, true);
                 GAVE_WAY.fetch_add(1, Ordering::Relaxed);
                 log_limited(format!(
                     "deathblow: our attempt on {n:#x} suppressed (peer first): peer {origin}'s throw {id} applied, ours gives way ({}, rtt {rtt_ms} ms)",
@@ -4268,6 +4581,8 @@ pub(crate) mod dblock {
                 ));
             }
             Theirs::OtherKeeps(other) => {
+                ownfill::set_db_take(n, false);
+                ownfill::set_db_yield(n, true);
                 DROPPED.fetch_add(1, Ordering::Relaxed);
                 THROW_DROPS.fetch_add(1, Ordering::Relaxed);
                 log_limited(format!(
@@ -4280,6 +4595,8 @@ pub(crate) mod dblock {
             Theirs::Verdict(prev) => {
                 set_ours(n, false);
                 set_peer(n, true);
+                ownfill::set_db_take(n, false);
+                ownfill::set_db_yield(n, true);
                 if prev == Holder::Us {
                     GAVE_WAY.fetch_add(1, Ordering::Relaxed);
                 }
@@ -4337,8 +4654,10 @@ pub(crate) mod dblock {
             for l in g.expire(now) {
                 if l.holder == Holder::Us {
                     set_ours(l.net, false);
+                    ownfill::set_db_take(l.net, false);
                 } else {
                     set_peer(l.net, false);
+                    ownfill::set_db_yield(l.net, false);
                 }
             }
             if !g.locks.iter().any(|l| l.holder != Holder::Us) {
@@ -4392,6 +4711,9 @@ fn on_game(from: u8, t: u8, body: &[u8]) {
             }
             if relays(host, mode) && whitelisted(t as u32) && !targets(true, Dst::All, origin, engaged_links()).is_empty() {
                 relay(t, origin, d);
+            }
+            if t == T_THROW && whitelisted(t as u32) {
+                release_remote_throw_pins(throw_wire_remote_slots(d, ME.load(Ordering::Relaxed)), crate::game::now_ms());
             }
             push_in(origin, t, d.to_vec());
         }
@@ -6422,6 +6744,7 @@ pub fn on_rest(why: &str) {
 /// before the world goes; the next world starts new handshakes (and netId checks).
 pub fn on_world_reset(why: &str) {
     dblock::reset();
+    clear_enemy_targets();
     set_client_stealth_miniboss(Vec::new());
     let mut g = engine();
     let Some(e) = g.as_mut() else { return };
@@ -6546,6 +6869,12 @@ mod tests {
         assert_eq!(throw_remote_slots(false, Some(0x100), 9, 0, &pnets), 0b100);
         assert_eq!(throw_remote_slots(false, Some(0xA000), 0x101, 0, &pnets), 0);
         assert_eq!(throw_remote_slots(false, Some(NO_NET_ID), NO_NET_ID, 0, &pnets), 0);
+        // Wire helper extracts remote slots without needing local pnet tables.
+        let mut wire = vec![0u8; 0x2C];
+        put_u16(&mut wire, THROW_DEFENDER, 0x0821);
+        put_u16(&mut wire, THROW_ATTACKER, WIRE_SLOT | 1);
+        assert_eq!(throw_wire_remote_slots(&wire, 0), 0b10);
+        assert_eq!(throw_wire_remote_slots(&wire, 1), 0);
     }
 
     #[test]
@@ -7103,6 +7432,39 @@ mod tests {
         put_u16(&mut d, 0x0C, WIRE_SLOT | 2);
         pnet_from_wire(&mut d, T_DAMAGE, &partial);
         assert_eq!(get_u16(&d, 0x0C), Some(NO_NET_ID));
+    }
+
+    #[test]
+    fn enemy_target_slot_translation_swaps_local_player_to_remote() {
+        let map_of = |me: usize, own: u16, peers: &[(usize, u16)]| -> PnetMap {
+            let mut m = [NO_NET_ID; SLOTS];
+            m[me] = own;
+            for &(s, n) in peers {
+                m[s] = n;
+            }
+            m
+        };
+        let host_a = map_of(0, 0xA000, &[(1, 0xA001), (2, 0xA002)]);
+        let host_b = map_of(0, 0xB000, &[(1, 0xB001), (2, 0xB002)]);
+        let joiner_a = map_of(1, 0xA000, &[(0, 0xA001), (2, 0xA002)]);
+
+        // Host targets Host (0xA000 / 0xB000 -> slot 0): on Joiner that must map to Host's remote (0xA001), NOT 0xA000!
+        let s0 = resolve_player_slot(0xA000, &host_a, &host_b);
+        assert_eq!(s0, Some(0));
+        assert_eq!(resolve_player_slot(0xB000, &host_a, &host_b), Some(0));
+        assert_eq!(map_target_slot_to_local(s0.unwrap(), &joiner_a), Some(0xA001));
+
+        // Host targets Joiner 1 (0xA001 -> slot 1): on Joiner that maps to Joiner's own player (0xA000).
+        let s1 = resolve_player_slot(0xA001, &host_a, &host_b);
+        assert_eq!(s1, Some(1));
+        assert_eq!(map_target_slot_to_local(s1.unwrap(), &joiner_a), Some(0xA000));
+
+        // 3-player peer slot 2 + NO_NET_ID/unmapped slot.
+        let s2 = resolve_player_slot(0xB002, &host_a, &host_b);
+        assert_eq!(s2, Some(2));
+        assert_eq!(map_target_slot_to_local(s2.unwrap(), &joiner_a), Some(0xA002));
+        assert_eq!(resolve_player_slot(NO_NET_ID, &host_a, &host_b), None);
+        assert_eq!(map_target_slot_to_local(4, &joiner_a), None);
     }
 
     #[test]
@@ -7876,16 +8238,27 @@ mod dblock_tests {
     }
 
     #[test]
+    fn serpent_throws_are_dropped_for_remote_peers() {
+        assert!(super::dblock::should_drop_serpent_throw(true));
+        assert!(!super::dblock::should_drop_serpent_throw(false));
+    }
+
+    #[test]
     fn client_yieldable_boss_rules() {
         // Untouched 2-life open-world miniboss (e.g. 2nd General 1100301): yieldable.
-        assert!(super::is_client_yieldable_boss(false, Some(1300), false, 2, 2, 1000, 1000, 500, 500));
+        assert!(super::is_client_yieldable_boss(false, false, false, Some(1300), false, 2, 2, 1000, 1000, 500, 500));
+        // Untouched 1-orb miniboss (e.g. Sakura Bull 2500570, lives0 == 1 reads lives == 0): yieldable.
+        assert!(super::is_client_yieldable_boss(false, false, true, Some(1400), false, 1, 0, 1000, 1000, 500, 500));
         // Great Serpent (c5010): yieldable.
-        assert!(super::is_client_yieldable_boss(false, Some(5010), false, 1, 1, 9999, 9999, 0, 0));
+        assert!(super::is_client_yieldable_boss(false, false, false, Some(5010), false, 1, 1, 9999, 9999, 0, 0));
+        // Folding Screen Monkeys capture targets (2000801..=2000804): yieldable.
+        assert!(super::is_client_yieldable_boss(true, true, false, Some(5020), false, 1, 1, 100, 100, 50, 50));
         // Main table boss (Owl, Genichiro, Isshin): never yielded.
-        assert!(!super::is_client_yieldable_boss(true, Some(1000), true, 2, 2, 5000, 5000, 2000, 2000));
+        assert!(!super::is_client_yieldable_boss(true, false, false, Some(1000), true, 2, 2, 5000, 5000, 2000, 2000));
         // Damaged / engaged miniboss or active boss gauge: never yielded.
-        assert!(!super::is_client_yieldable_boss(false, Some(1300), false, 2, 2, 950, 1000, 500, 500));
-        assert!(!super::is_client_yieldable_boss(false, Some(1300), true, 2, 2, 1000, 1000, 500, 500));
+        assert!(!super::is_client_yieldable_boss(false, false, false, Some(1300), false, 2, 2, 950, 1000, 500, 500));
+        assert!(!super::is_client_yieldable_boss(false, false, false, Some(1300), true, 2, 2, 1000, 1000, 500, 500));
+        assert!(!super::is_client_yieldable_boss(false, false, true, Some(1400), true, 1, 0, 1000, 1000, 500, 500));
     }
 }
 

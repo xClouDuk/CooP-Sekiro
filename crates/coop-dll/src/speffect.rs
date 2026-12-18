@@ -29,7 +29,8 @@
 //!   SpEffect qualification `0x6B3DE0`. The only other holder-15 reader is
 //!   `0x10CE6E0`, used by the debug text `0xC03C30` only (not hooked).
 //! - `0x9E9C00(chr, id, source, 0, 0, &{1,1,1,1}, 1.0, force, 0, 0)` adds,
-//!   `0xBFEFB0(list, id)` tests, `0xC00340(list, id)` marks for removal;
+//!   `0xBFEFB0(list, id)` tests, `0xBFB6D0(list, id) -> bool` removes (unlinks & frees
+//!   via `0xC01300`; `0xC00340` only sets `+0x26 = 1` for one update);
 //!   list = `*(chr+0x11D0)`; nodes cache the row pointer at `+0x60`.
 //! - Max HP `0xC01940` → `0xC04E30` reads `+0x10`; max posture `0xBFD500` →
 //!   `0xC04FB0` reads `+0x18` (maxStaminaRate); NG+ factor when `+0x168`
@@ -46,6 +47,12 @@ use crate::log;
 /// Row ids are `ROW_ID_BASE + stacks` (1..=ROWS).
 pub const ROW_ID_BASE: u32 = 2_140_000_000;
 pub const ROWS: u32 = 5;
+/// Purely visual right-hand blade flame rows for Crimson Thread PvP (`PVP_ROW_ID_BASE + color`, 1..=6).
+pub const PVP_ROW_ID_BASE: u32 = 2_140_000_100;
+pub const PVP_ROWS: u32 = 6;
+/// Native Kusabimaru blade enchantment VFX rows (Blue Lazulite, Orange Flame, Purple Confetti,
+/// Crimson Bestowal, Emerald Bestowal, Gold Vortex — all resident in sfxbnd_commoneffects.ffxbnd.dcx).
+pub const PVP_VFX_IDS: [i32; PVP_ROWS as usize] = [6030, 6020, 6031, 6040, 6050, 6080];
 /// sizeof(SP_EFFECT_PARAM_ST) (vendor generated.rs).
 pub const ROW_SIZE: usize = 0x440;
 /// Attack power lost per stack, percent (spec: 1 - 0.05k).
@@ -71,9 +78,11 @@ const MOD_DATA: usize = 0x18;
 const DATA_HP: usize = 0x130;
 const APPLY_RVA: usize = 0x9E9C00;
 const HAS_RVA: usize = 0xBFEFB0;
-const REMOVE_RVA: usize = 0xC00340;
+const REMOVE_RVA: usize = 0xBFB6D0;
 /// `mov rax, rsp; mov [rax+8], rbx; mov [rax+10h], rbp` (IDA bytes at 0x9E9C00).
 const APPLY_PROLOGUE: [u8; 11] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x68, 0x10];
+/// `sub rsp, 28h; mov eax, edx; mov rdx, [rcx+8]` (0xBFB6D0, unlinks and frees via 0xC01300).
+const REMOVE_PROLOGUE: [u8; 10] = [0x48, 0x83, 0xEC, 0x28, 0x8B, 0xC2, 0x48, 0x8B, 0x51, 0x08];
 
 /// SP_EFFECT_PARAM_ST offsets (vendor generated.rs, computed from field order).
 mod f {
@@ -87,6 +96,7 @@ mod f {
     pub const CATEGORY_PRIORITY: usize = 0x148;
     pub const SAVE_CATEGORY: usize = 0x149;
     pub const STATE_INFO: usize = 0x15E;
+    pub const WEP_PARAM_CHANGE: usize = 0x160;
     /// effectTargetSelf/Friend/Enemy/Player/AI/Live/Ghost/WhiteGhost.
     pub const BITS_167: usize = 0x167;
     /// bit 0 targetBlackGhost, 1 targetAttacker, 2 dispIconNonactive, 6 bGameClearBonus.
@@ -100,6 +110,7 @@ mod f {
     pub const BITS_16E: usize = 0x16E;
     /// bits 0..2 effectTargetOpposeTarget/FriendlyTarget/SelfTarget.
     pub const BITS_174: usize = 0x174;
+    pub const VFX_ID: usize = 0x178;
     /// bit 3 effectTargetPcDeceased.
     pub const BITS_275: usize = 0x275;
     pub const DARK_ATTACK_POWER_RATE: usize = 0x1EC;
@@ -309,6 +320,20 @@ pub fn make_row(template: &[u8], donor: &[u8], k: u32, pct: u32, icon: i32) -> V
     r
 }
 
+/// Purely visual right-hand blade flame SpEffect row for Crimson Thread PvP (`vfx_id` = 6030/6020/...).
+/// Leaves all stat, HP, posture, and attack-power rates at 1.0 with no HUD icon.
+pub fn make_pvp_row(template: &[u8], donor: &[u8], vfx_id: i32) -> Vec<u8> {
+    let mut r = make_row(template, donor, 0, 0, -1);
+    r[f::BITS_167] = 0xEF; // self, friend, enemy, player, live, ghost, whiteGhost (allow local + remote PlayerIns)
+    r[f::BITS_168] = (r[f::BITS_168] | 0x03) & !0x40;
+    r[f::BITS_16D] = 0xFF;
+    r[f::BITS_16E] = 0xFF;
+    r[f::BITS_174] = 0x07;
+    r[f::WEP_PARAM_CHANGE] = 1;
+    wr_u32(&mut r, f::VFX_ID, vfx_id as u32);
+    r
+}
+
 // ---------------------------------------------------------------------------
 // Lookup detour (any thread: the game looks params up from loader threads too).
 
@@ -326,24 +351,40 @@ struct RowMem(UnsafeCell<[[u8; ROW_SIZE]; ROWS as usize]>);
 // Written only before ROWS_ON is set (Release), read only after (Acquire).
 unsafe impl Sync for RowMem {}
 static ROW_MEM: RowMem = RowMem(UnsafeCell::new([[0; ROW_SIZE]; ROWS as usize]));
+
+#[repr(C, align(16))]
+struct PvpRowMem(UnsafeCell<[[u8; ROW_SIZE]; PVP_ROWS as usize]>);
+unsafe impl Sync for PvpRowMem {}
+static PVP_ROW_MEM: PvpRowMem = PvpRowMem(UnsafeCell::new([[0; ROW_SIZE]; PVP_ROWS as usize]));
+
 static ROWS_ON: AtomicBool = AtomicBool::new(false);
+static BUILD_FAILED: AtomicBool = AtomicBool::new(false);
 static ROW_VERSION: AtomicUsize = AtomicUsize::new(0);
 static LOOKUP_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 type LookupFn = extern "C" fn(*mut ParamRef, i32);
 
-/// One of our death debuff ids (only this machine has these rows; native.rs
+/// One of our custom rows (only this machine has these rows; native.rs
 /// hides them from the game's SpEffect list packet).
 pub fn is_own_row(id: i32) -> bool {
     (1..=ROWS).contains(&(id as u32).wrapping_sub(ROW_ID_BASE))
+        || (1..=PVP_ROWS).contains(&(id as u32).wrapping_sub(PVP_ROW_ID_BASE))
 }
 
 fn our_row(id: i32) -> Option<usize> {
-    let k = (id as u32).wrapping_sub(ROW_ID_BASE);
-    if !(1..=ROWS).contains(&k) || !ROWS_ON.load(Ordering::Acquire) {
+    if !ROWS_ON.load(Ordering::Acquire) {
         return None;
     }
-    Some(unsafe { (*ROW_MEM.0.get())[k as usize - 1].as_ptr() } as usize)
+    let k = (id as u32).wrapping_sub(ROW_ID_BASE);
+    if (1..=ROWS).contains(&k) {
+        return Some(unsafe { (*ROW_MEM.0.get())[k as usize - 1].as_ptr() } as usize);
+    }
+    let p = (id as u32).wrapping_sub(PVP_ROW_ID_BASE);
+    if (1..=PVP_ROWS).contains(&p) {
+        return Some(unsafe { (*PVP_ROW_MEM.0.get())[p as usize - 1].as_ptr() } as usize);
+    }
+    None
 }
 
 extern "C" fn lookup_detour(out: *mut ParamRef, id: i32) {
@@ -359,12 +400,9 @@ extern "C" fn lookup_detour(out: *mut ParamRef, id: i32) {
     orig(out, id);
 }
 
-/// At startup (title screen, before any character exists), only when
-/// `death_debuff_icon` is on: our ids pass through until the rows are built.
+/// At startup (title screen, before any character exists): always installed so both
+/// death debuff rows and PvP blade flame rows work through the lookup hook.
 pub fn install_hook() {
-    if crate::tuning::DEATH_DEBUFF_ICON.load(Ordering::Relaxed) == 0 {
-        return;
-    }
     let detour: LookupFn = lookup_detour;
     if let Some(page) =
         crate::hook::install_detour(LOOKUP_RVA, &LOOKUP_PROLOGUE, detour as usize, "SpEffect lookup (0x10CEC30)")
@@ -398,7 +436,15 @@ static ONE4: Vec4 = Vec4([1.0; 4]);
 
 type ApplyFn = extern "C" fn(usize, i32, usize, u8, u8, *const [f32; 4], f32, u8, i32, u8) -> u8;
 type ListFn = extern "C" fn(usize, i32) -> u8;
-type RemoveFn = extern "C" fn(usize, i32) -> usize;
+type RemoveFn = extern "C" fn(usize, i32) -> u8;
+
+fn remove_all(remove: RemoveFn, list: usize, id: i32) {
+    for _ in 0..4 {
+        if remove(list, id) == 0 {
+            break;
+        }
+    }
+}
 
 pub struct Effects {
     state: State,
@@ -429,18 +475,14 @@ impl Effects {
             State::Ready => return true,
             State::Unknown => {}
         }
-        match build(pct, icon_setting) {
-            Ok(()) => {
-                self.state = State::Ready;
-                true
-            }
-            Err(Error::NotYet) => false,
-            Err(Error::Fatal(e)) => {
-                ROWS_ON.store(false, Ordering::Release);
-                log::line(&format!("speffect: rows not enabled: {e}; death debuff falls back to base value writes"));
-                self.state = State::Failed;
-                false
-            }
+        if ensure_built_with(pct, icon_setting) {
+            self.state = State::Ready;
+            true
+        } else if BUILD_FAILED.load(Ordering::Acquire) {
+            self.state = State::Failed;
+            false
+        } else {
+            false
         }
     }
 
@@ -464,7 +506,7 @@ impl Effects {
         for j in 1..=ROWS {
             let id = (ROW_ID_BASE + j) as i32;
             if j != k && has(list, id) != 0 {
-                remove(list, id);
+                remove_all(remove, list, id);
             }
         }
         self.active = 0;
@@ -501,6 +543,80 @@ impl Effects {
     }
 }
 
+/// Ensures custom SpEffect rows (both death debuffs and PvP blade flames) are built.
+pub fn ensure_ready() -> bool {
+    let icon = crate::tuning::DEATH_DEBUFF_ICON.load(Ordering::Relaxed);
+    ensure_built_with(10, icon.max(1))
+}
+
+fn ensure_built_with(pct: u32, icon_setting: u32) -> bool {
+    if ROWS_ON.load(Ordering::Acquire) {
+        return true;
+    }
+    if BUILD_FAILED.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(_guard) = BUILD_LOCK.lock() else { return false };
+    if ROWS_ON.load(Ordering::Acquire) {
+        return true;
+    }
+    if BUILD_FAILED.load(Ordering::Acquire) {
+        return false;
+    }
+    match build(pct, icon_setting) {
+        Ok(()) => true,
+        Err(Error::NotYet) => false,
+        Err(Error::Fatal(e)) => {
+            ROWS_ON.store(false, Ordering::Release);
+            BUILD_FAILED.store(true, Ordering::Release);
+            log::line(&format!("speffect: rows not enabled: {e}"));
+            false
+        }
+    }
+}
+
+/// Synchronizes the Crimson Thread katana blade flame SpEffect (`color` = 0 off, 1..=6 blade flame color)
+/// onto a local or native remote `PlayerIns`. Must run on the main game thread (`FrameBegin`).
+pub fn sync_pvp_flame(chr_addr: usize, color: u8) {
+    if chr_addr == 0 || !ensure_ready() {
+        return;
+    }
+    let base = module_base();
+    let Some(list) = read_ptr(chr_addr + CHR_SP_LIST) else { return };
+    let alive = read_ptr(chr_addr + CHR_MODULES)
+        .and_then(|m| read_ptr(m + MOD_DATA))
+        .and_then(|d| read::<i32>(d + DATA_HP))
+        .is_some_and(|hp| hp > 0);
+    let has: ListFn = unsafe { std::mem::transmute(base + HAS_RVA) };
+    let remove: RemoveFn = unsafe { std::mem::transmute(base + REMOVE_RVA) };
+    let want_c = if alive && (1..=PVP_ROWS as u8).contains(&color) { color } else { 0 };
+    for c in 1..=PVP_ROWS as u8 {
+        let id = (PVP_ROW_ID_BASE + c as u32) as i32;
+        if c != want_c && has(list, id) != 0 {
+            remove_all(remove, list, id);
+        }
+    }
+    if want_c == 0 {
+        return;
+    }
+    let want_id = (PVP_ROW_ID_BASE + want_c as u32) as i32;
+    if has(list, want_id) != 0 {
+        return;
+    }
+    let Some(wcm) = read_ptr(base + WORLD_CHR_MAN) else { return };
+    let main_player = read_ptr(wcm + WCM_MAIN_PLAYER).unwrap_or(0);
+    let apply: ApplyFn = unsafe { std::mem::transmute(base + APPLY_RVA) };
+    // `0x9E9C00` calls `0x9F36C0(chr)` and skips applying SpEffects when `chr != *(wcm+0x88)`.
+    // On `FrameBegin` we temporarily swap `*(wcm+0x88)` for the synchronous call on a remote PlayerIns.
+    if chr_addr != main_player && main_player != 0 {
+        unsafe { ((wcm + WCM_MAIN_PLAYER) as *mut usize).write(chr_addr) };
+        let _r = apply(chr_addr, want_id, chr_addr, 0, 0, &ONE4.0, 1.0, 0, 0, 0);
+        unsafe { ((wcm + WCM_MAIN_PLAYER) as *mut usize).write(main_player) };
+    } else {
+        let _r = apply(chr_addr, want_id, chr_addr, 0, 0, &ONE4.0, 1.0, 0, 0, 0);
+    }
+}
+
 /// Builds our rows from the loaded SpEffectParam, self-tests the hooked
 /// lookup and enables the rows.
 fn build(pct: u32, icon_setting: u32) -> Result<(), Error> {
@@ -514,6 +630,10 @@ fn build(pct: u32, icon_setting: u32) -> Result<(), Error> {
     let mut prologue = [0u8; APPLY_PROLOGUE.len()];
     if !read_bytes(base + APPLY_RVA, &mut prologue) || prologue != APPLY_PROLOGUE {
         return Err(fatal(format!("0x9E9C00 prologue {prologue:02x?} does not match")));
+    }
+    let mut rem_prologue = [0u8; REMOVE_PROLOGUE.len()];
+    if !read_bytes(base + REMOVE_RVA, &mut rem_prologue) || rem_prologue != REMOVE_PROLOGUE {
+        return Err(fatal(format!("0xBFB6D0 prologue {rem_prologue:02x?} does not match")));
     }
     let repo = unsafe { SoloParamRepository::instance() }.map_err(|_| Error::NotYet)?;
     let holder = repo.solo_param_holders.get(SP_EFFECT_HOLDER).ok_or(Error::NotYet)?;
@@ -538,6 +658,11 @@ fn build(pct: u32, icon_setting: u32) -> Result<(), Error> {
     for k in 1..=ROWS {
         if p.find(ROW_ID_BASE + k).is_some() {
             return Err(fatal(format!("row {} already exists", ROW_ID_BASE + k)));
+        }
+    }
+    for c in 1..=PVP_ROWS {
+        if p.find(PVP_ROW_ID_BASE + c).is_some() {
+            return Err(fatal(format!("pvp row {} already exists", PVP_ROW_ID_BASE + c)));
         }
     }
     log::line(&format!("speffect: SpEffectParam {} rows at {file:#x} (file not modified)", p.count()));
@@ -587,6 +712,10 @@ fn build(pct: u32, icon_setting: u32) -> Result<(), Error> {
     for k in 1..=ROWS {
         mem[k as usize - 1].copy_from_slice(&make_row(&template, donor, k, pct, icon));
     }
+    let pvp_mem = unsafe { &mut *PVP_ROW_MEM.0.get() };
+    for c in 1..=PVP_ROWS {
+        pvp_mem[c as usize - 1].copy_from_slice(&make_pvp_row(&template, donor, PVP_VFX_IDS[c as usize - 1]));
+    }
     log::line(&format!("speffect: our row vs template: {}", diff(&template, &mem[0], 48)));
     ROW_VERSION.store(version as usize, Ordering::Relaxed);
     ROWS_ON.store(true, Ordering::Release);
@@ -599,11 +728,20 @@ fn build(pct: u32, icon_setting: u32) -> Result<(), Error> {
             return Err(fatal(format!("self-test: id {} -> {row:#x}, expected {want:#x}", ROW_ID_BASE + k)));
         }
     }
+    for c in 1..=PVP_ROWS {
+        let want = pvp_mem[c as usize - 1].as_ptr() as usize;
+        let (row, v) = game_lookup(PVP_ROW_ID_BASE + c);
+        if row != want || v != version {
+            return Err(fatal(format!("self-test: pvp id {} -> {row:#x}, expected {want:#x}", PVP_ROW_ID_BASE + c)));
+        }
+    }
     check_vanilla("rows on")?;
     log::line(&format!(
-        "speffect: rows {}..{} enabled through the lookup hook; self-test passed for {} vanilla ids",
+        "speffect: rows {}..{} + pvp {}..{} enabled through the lookup hook; self-test passed for {} vanilla ids",
         ROW_ID_BASE + 1,
         ROW_ID_BASE + ROWS,
+        PVP_ROW_ID_BASE + 1,
+        PVP_ROW_ID_BASE + PVP_ROWS,
         p.count()
     ));
     Ok(())
@@ -749,6 +887,30 @@ mod tests {
         assert!(our_row((ROW_ID_BASE + 1) as i32).is_none());
         assert!(our_row(ROW_ID_BASE as i32).is_none());
         assert!(our_row((ROW_ID_BASE + ROWS + 1) as i32).is_none());
+        assert!(our_row((PVP_ROW_ID_BASE + 1) as i32).is_none());
+        assert!(our_row((PVP_ROW_ID_BASE + PVP_ROWS) as i32).is_none());
+        assert!(our_row((PVP_ROW_ID_BASE + PVP_ROWS + 1) as i32).is_none());
         assert!(our_row(-1).is_none());
+        assert!(is_own_row((PVP_ROW_ID_BASE + 1) as i32));
+        assert!(is_own_row((PVP_ROW_ID_BASE + PVP_ROWS) as i32));
+        assert!(!is_own_row((PVP_ROW_ID_BASE + PVP_ROWS + 1) as i32));
+    }
+
+    #[test]
+    fn pvp_rows_set_weapon_vfx_and_neutral_stats() {
+        assert_eq!(PVP_VFX_IDS, [6030, 6020, 6031, 6040, 6050, 6080]);
+        let mut template = vec![0u8; ROW_SIZE];
+        wr_f32(&mut template, f::MAX_HP_RATE, 1.0);
+        let donor = vec![0u8; ROW_SIZE];
+        for &vfx_id in &PVP_VFX_IDS {
+            let r = make_pvp_row(&template, &donor, vfx_id);
+            assert_eq!(rd_i32(&r, f::ICON_ID), -1);
+            assert_eq!(rd_f32(&r, f::EFFECT_ENDURANCE), -1.0);
+            assert!((rd_f32(&r, f::MAX_HP_RATE) - 1.0).abs() < 1e-6);
+            assert!((rd_f32(&r, f::MAX_STAMINA_RATE) - 1.0).abs() < 1e-6);
+            assert!((rd_f32(&r, f::ATTACK_POWER_RATES) - 1.0).abs() < 1e-6);
+            assert_eq!(r[f::WEP_PARAM_CHANGE], 1);
+            assert_eq!(rd_i32(&r, f::VFX_ID), vfx_id);
+        }
     }
 }

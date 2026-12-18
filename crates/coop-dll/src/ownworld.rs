@@ -60,7 +60,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -218,6 +218,9 @@ const QUEST_BASE_NO_LOAD: Duration = Duration::from_secs(60);
 
 /// When the last boss defeat was seen (`game::now_ms`), set by `note_defeat`.
 static DEFEAT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Guards `repair_undefeated_boss_flags` so it runs once per world load (including solo offline loads).
+static BOSS_FLAGS_REPAIRED_THIS_LOAD: AtomicBool = AtomicBool::new(false);
 
 /// A boss fell (ours: bossrules.rs HandleBossDefeat; the friend's: world.rs `EV_BOSS(2)`).
 /// The flags switched on around it are session progress (`Category::BossDefeat`).
@@ -528,6 +531,58 @@ fn index(recs: &[(u32, Vec<u8>)]) -> HashMap<u32, &[u8]> {
 
 fn flag_in(recs: &HashMap<u32, &[u8]>, id: u32) -> bool {
     recs.get(&record_base(id)).is_some_and(|b| get_bit(b, id % 1000))
+}
+
+/// Keeps restored encounter flags consistent:
+/// - When `enc.defeat_flag` is `true`, ensures any paged-in `primary_entity_flag(enc)`
+///   (`10_000_000 + hbd_final`) is also `true` (never un-kills a defeated boss).
+/// - When `enc.defeat_flag` is `false`, clears persistent entity-defeat flags (`10_000_000 + entity`)
+///   and non-story phase flags inside `recs` (plus `8303` for Guardian Ape if `9307` is not true).
+fn sanitize_undefeated_boss_flags(recs: &mut [(u32, Vec<u8>)]) -> usize {
+    let read = |recs: &[(u32, Vec<u8>)], id: u32| -> Option<bool> {
+        let base = record_base(id);
+        recs.iter().find(|(b, _)| *b == base).map(|(_, bytes)| get_bit(bytes, id % 1000))
+    };
+    let write_flag = |recs: &mut [(u32, Vec<u8>)], id: u32, on: bool| -> usize {
+        let base = record_base(id);
+        if let Some((_, bytes)) = recs.iter_mut().find(|(b, _)| *b == base)
+            && get_bit(bytes, id % 1000) != on
+            && set_bit(bytes, id % 1000, on)
+        {
+            1
+        } else {
+            0
+        }
+    };
+    let mut changed = 0;
+    for enc in crate::bosses::ENCOUNTERS {
+        if enc.scripted_loss {
+            continue;
+        }
+        let Some(defeat_on) = read(recs, enc.defeat_flag) else {
+            continue;
+        };
+        let successor_defeated = enc.defeat_flag == 9304 && read(recs, 9307).unwrap_or(false);
+        if defeat_on {
+            if let Some(pef) = crate::bosses::primary_entity_flag(enc)
+                && crate::bosses::needs_entity_flag_completion(true, read(recs, pef))
+            {
+                changed += write_flag(recs, pef, true);
+                if enc.defeat_flag == 9304 {
+                    changed += write_flag(recs, 11_700_801, true);
+                    changed += write_flag(recs, 8303, true);
+                }
+            }
+            continue;
+        }
+        for stale in crate::bosses::undefeated_boss_stale_flags(enc) {
+            changed += write_flag(recs, stale, false);
+        }
+        if enc.defeat_flag == 9304 && !successor_defeated {
+            changed += write_flag(recs, 8303, false);
+        }
+    }
+    changed
 }
 
 /// Candidates that are on now but were off in both the host's baseline and our backup.
@@ -1009,6 +1064,16 @@ struct State {
     armed: Option<Armed>,
     /// Reloads that did not lead to a write (no load, or no ready flag manager in it).
     failed_reloads: u32,
+    /// Last `world::current_rest_idol()` seen in own world (triggers solo Idol-rest repair).
+    last_solo_rest: Option<i32>,
+    /// Boss names given a clean Idol reload recently, with timestamp (60 s cooldown).
+    repair_reloaded: HashMap<&'static str, Instant>,
+    /// Queued one-shot clean Idol reload after live flag repair `(boss_name, queued_at)`.
+    pending_repair_reload: Option<(&'static str, Instant)>,
+    /// Retry gate for `pending_repair_reload`.
+    repair_warp: game::WarpWait,
+    /// Boss defeat flags (`93xx`) adopted from the host when resting at an Idol in co-op.
+    adopted_host_bosses: HashSet<u32>,
 }
 
 /// A merge restore armed together with its reload warp (2026-10-23, after the live
@@ -1050,6 +1115,40 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     Some(f(g.get_or_insert_with(State::default)))
 }
 
+/// Marks `defeat_flag` (`93xx`) as adopted from the host during this session (e.g. on Idol rest)
+/// so `ownworld::fold` favours the host's boss progression even if it was already defeated at join.
+pub fn note_host_boss_adopted(defeat_flag: u32) {
+    with_state(|st| {
+        if st.active.is_some() {
+            st.adopted_host_bosses.insert(defeat_flag);
+        }
+    });
+}
+
+/// Pure helper: returns adopted host boss defeat flags not yet in `progress` or `backup` that are
+/// live ON and allowed in the joiner's story phase.
+fn collect_adopted_boss_flags(
+    adopted: &HashSet<u32>,
+    own_phase: Option<u32>,
+    base_phase: Option<u32>,
+    backup: &[(u32, Vec<u8>)],
+    progress: &BTreeSet<u32>,
+    get_flag: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    let own = index(backup);
+    adopted
+        .iter()
+        .copied()
+        .filter(|&id| {
+            !progress.contains(&id)
+                && world::should_sync(id)
+                && cross_phase_keeps_flag(own_phase, base_phase, id)
+                && get_flag(id)
+                && !flag_in(&own, id)
+        })
+        .collect()
+}
+
 /// world.rs `apply_dump`, before our shared records are zeroed (client, game thread).
 pub fn before_join_snapshot(fm: usize) {
     with_state(|st| {
@@ -1077,7 +1176,7 @@ pub fn before_join_snapshot(fm: usize) {
         if let Some(a) = st.active.as_mut() {
             // A reconnect (or a session continued after a crash): what changed since the
             // previous snapshot is progress; the backup stays the one of our own world.
-            let added = fold(fm, a);
+            let added = fold(fm, a, &st.adopted_host_bosses);
             // Quest units changed since the previous snapshot: taken now, the next
             // snapshot replaces the world they are compared in.
             let (units, _) = fold_quests(fm, a);
@@ -1123,6 +1222,7 @@ pub fn before_join_snapshot(fm: usize) {
             write_file(&s);
             st.active = Some(s);
             st.idols_opened.clear();
+            st.adopted_host_bosses.clear();
         }
         st.no_client_since = None;
         st.warp.reset();
@@ -1186,7 +1286,7 @@ pub fn after_join_snapshot(fm: usize) {
 }
 
 /// Progress flags on now and off in the baseline and the backup: added to `progress`.
-fn fold(fm: usize, a: &mut Saved) -> usize {
+fn fold(fm: usize, a: &mut Saved, adopted_host_bosses: &HashSet<u32>) -> usize {
     // No baseline yet (a crash between the backup and the copy): nothing can be told
     // apart from the host's world, so nothing counts.
     if a.baseline.is_empty() {
@@ -1213,8 +1313,35 @@ fn fold(fm: usize, a: &mut Saved) -> usize {
     // flags never count as session progress on top of the joiner's own world.
     cands.retain(|&id| world::should_sync(id) && !a.progress.contains(&id) && cross_phase_keeps_flag(a.own_phase, a.base_phase, id));
     let fresh = fresh_progress(cands, |id| world::get_flag(fm, id), &a.baseline, &a.backup);
-    let n = fresh.len();
+    let mut n = fresh.len();
     a.progress.extend(fresh);
+    let adopted = collect_adopted_boss_flags(adopted_host_bosses, a.own_phase, a.base_phase, &a.backup, &a.progress, |id| {
+        world::get_flag(fm, id)
+    });
+    n += adopted.len();
+    a.progress.extend(adopted);
+    // Atomically fold live ON persistent entity flags (`10_000_000 + entity`) for any
+    // encounter whose defeat flag is already in `a.progress`, so a defeat flag cannot be
+    // folded without its entity completion flags.
+    for enc in crate::bosses::ENCOUNTERS {
+        if enc.scripted_loss || !a.progress.contains(&enc.defeat_flag) {
+            continue;
+        }
+        for &entity in enc.entities {
+            if entity <= 0 {
+                continue;
+            }
+            let eid = 10_000_000u32 + entity as u32;
+            if world::should_sync(eid)
+                && !a.progress.contains(&eid)
+                && cross_phase_keeps_flag(a.own_phase, a.base_phase, eid)
+                && world::get_flag(fm, eid)
+                && a.progress.insert(eid)
+            {
+                n += 1;
+            }
+        }
+    }
     n
 }
 
@@ -1361,23 +1488,28 @@ impl State {
 
     /// Boss defeats, ObjActs and the flags switched on around them; quest flag writes
     /// (`settled`: past the first seconds after a load).
-    fn pump(&mut self, player: Chr, anims: &[(Option<crate::peers::PeerId>, Option<i32>)], settled: bool, now: Instant) {
+    fn pump(&mut self, fm: usize, player: Chr, anims: &[(Option<crate::peers::PeerId>, Option<i32>)], settled: bool, now: Instant) {
         let d = DEFEAT_MS.load(Ordering::Acquire);
         if d != 0 && d != self.defeat_seen {
             self.defeat_seen = d;
             self.open_window(Category::BossDefeat, DEFEAT_BEFORE, DEFEAT_AFTER, now);
         }
-        // Minibosses: the gauge goes away with its boss dead while we live [I].
+        // Only open `BossDefeat` when `bosses::classify(GaugeOff)` confirms a real defeat
+        // (miniboss or defeated encounter) — ignoring intermediate fake deaths like Guardian Ape P1.
         let gauge = game::boss_state().map(|b| b.entity);
         if let (Some(e), None) = (self.gauge, gauge)
             && e > 0
             && player.hp().is_some_and(|h| h > 0)
-            // Still loaded (the corpse stays until a reload) and at 0 HP: not a load or
-            // an escape from the arena.
-            && game::chr_by_entity_id(e).and_then(|c| c.hp()).is_some_and(|h| h <= 0)
         {
-            log::line(&format!("own world: boss gauge of {e} went away with the boss dead, flags around it count as progress"));
-            self.open_window(Category::BossDefeat, DEFEAT_BEFORE, DEFEAT_AFTER, now);
+            let dead = game::chr_by_entity_id(e).and_then(|c| c.hp()).is_some_and(|h| h <= 0);
+            let verdict = crate::bosses::classify(
+                crate::bosses::Sig::GaugeOff { entity: e, chr_dead_or_gone: dead },
+                &|id| world::get_flag(fm, id),
+            );
+            if matches!(verdict, crate::bosses::Verdict::Defeated(_) | crate::bosses::Verdict::MiniDefeated) {
+                log::line(&format!("own world: boss gauge of {e} went away ({verdict:?}), flags around it count as progress"));
+                self.open_window(Category::BossDefeat, DEFEAT_BEFORE, DEFEAT_AFTER, now);
+            }
         }
         self.gauge = gauge;
         if let Some(l) = lists() {
@@ -1440,7 +1572,7 @@ impl State {
         if self.fold_at.is_none_or(|t| now.duration_since(t) >= FOLD_EVERY) {
             self.fold_at = Some(now);
             if let Some(a) = self.active.as_mut() {
-                let n = fold(fm, a);
+                let n = fold(fm, a, &self.adopted_host_bosses);
                 if n > 0 {
                     self.dirty = true;
                     log::line(&format!("own world: {n} new progress flags ({} in total)", a.progress.len()));
@@ -1512,11 +1644,13 @@ impl State {
                     log::line(&format!("own world: Kuro's Charm back to our own: {} (live {})", world::phase_names(mask), world::phase_names(live)));
                 }
             }
+            let _ = world::repair_undefeated_boss_flags(fm);
+            let _ = world::repair_corrupted_shop_stock_flags(fm);
             self.finish_restore(a.slot);
             crate::dialog::game_notice("Back in your own world. It now matches the shared world.".into(), crate::dialog::Importance::Membership, 8);
             return Some(false);
         }
-        fold(fm, &mut a);
+        fold(fm, &mut a, &self.adopted_host_bosses);
         let mode = crate::tuning::merge_quests();
         let (_, same) = fold_quests(fm, &mut a);
         let no_quests = BTreeMap::new();
@@ -1539,6 +1673,7 @@ impl State {
         // our death-penalty state): the records are rewritten whole.
         let live = world::read_shared_records(fm);
         let bases: HashSet<u32> = live.iter().map(|(b, _)| *b).chain(a.backup.iter().map(|(b, _)| *b)).collect();
+        let own_per_player = world::read_per_player_flags_for_records(fm, bases.iter().copied());
         let mut keep: Vec<(u32, bool)> = DEATH_FLAGS.map(|id| (id, world::get_flag(fm, id))).collect();
         // The other per-player state (9100, 9110, ..., the dragonrot cure 627 / 70-75): live too.
         keep.extend(
@@ -1549,6 +1684,14 @@ impl State {
         );
         if let Some(items) = world::per_player_flags() {
             keep.extend(items.iter().filter(|&&id| bases.contains(&record_base(id))).map(|&id| (id, world::get_flag(fm, id))));
+        }
+        // Any Ashina Castle idol grayout flag that was on in our backup and cleared during this
+        // session stays cleared on restore so leaving co-op never re-grays unlocked idols.
+        let own_index = index(&a.backup);
+        for &gflag in crate::idols::grayout_flags() {
+            if flag_in(&own_index, gflag) && !world::get_flag(fm, gflag) {
+                keep.push((gflag, false));
+            }
         }
         // Idol activations of the session: every flag of the activation at its session value
         // (on or off), applied after the progress like the per-player flags.
@@ -1578,7 +1721,13 @@ impl State {
         recs.extend(refused.iter().filter_map(|(b, _, _)| live_map.get(b).map(|v| (*b, (*v).clone()))));
         // Issue #2: only the records whose own state we saw are ours to rewrite; every other
         // live one keeps its session bytes instead of being zeroed.
-        let (recs, kept_live) = final_records(recs, &live, |b| a.tuples.get(&b).is_some_and(|&t| world::record_tuple(fm, b) == Some(t)));
+        let (mut recs, kept_live) = final_records(recs, &live, |b| a.tuples.get(&b).is_some_and(|&t| world::record_tuple(fm, b) == Some(t)));
+        let stale_cleared = sanitize_undefeated_boss_flags(&mut recs);
+        if stale_cleared > 0 {
+            log::line(&format!(
+                "own world: cleared {stale_cleared} stale undefeated-boss flag(s) from restored records"
+            ));
+        }
         if !kept_live.is_empty() {
             log::line(&format!(
                 "own world: {} live records keep their session state (not paged in when our own world was backed up, so we never saw it): {:?}",
@@ -1597,6 +1746,8 @@ impl State {
             kept_live.len()
         ));
         let (written, missing) = world::write_records_raw(fm, &recs);
+        world::write_flags_direct(fm, &own_per_player);
+        let _ = world::repair_corrupted_shop_stock_flags(fm);
         // The story phase (outside the shared records): the session's if it moved it, else ours.
         match (a.own_phase, a.base_phase) {
             (Some(own), Some(base)) => {
@@ -1745,6 +1896,7 @@ impl State {
         self.idols_opened.clear();
         self.armed = None;
         self.failed_reloads = 0;
+        self.adopted_host_bosses.clear();
     }
 }
 
@@ -1828,8 +1980,12 @@ pub fn on_frame(player: Chr, anim: Option<i32>, peers: &PeerSet, in_world_for: D
         if loaded {
             // A load: check for a file again; the old gauge belongs to the old map.
             st.checked_load = false;
-            st.gauge = None;
             st.quest_loaded = true;
+            st.gauge = None;
+            st.pending_repair_reload = None;
+            st.repair_warp.reset();
+            st.last_solo_rest = None;
+            BOSS_FLAGS_REPAIRED_THIS_LOAD.store(false, Ordering::Release);
         }
         st.last_in_world = in_world_for;
         // An armed restore whose reload did not write (or, in the fallback, did not load).
@@ -1861,10 +2017,70 @@ pub fn on_frame(player: Chr, anim: Option<i32>, peers: &PeerSet, in_world_for: D
         }
         if st.active.is_none() {
             st.ring = None;
+            let rest_idol = world::current_rest_idol();
+            let rest_started = rest_idol > 0 && st.last_solo_rest != Some(rest_idol);
+            st.last_solo_rest = (rest_idol > 0).then_some(rest_idol);
+            if rest_started {
+                crate::idols::clear_grayout_on_rest(rest_idol);
+            }
+            let run_repair = (in_world_for >= Duration::from_secs(2)
+                && !BOSS_FLAGS_REPAIRED_THIS_LOAD.swap(true, Ordering::AcqRel))
+                || rest_started;
+            if run_repair && game::boss_state().is_none() && !game::remnant() && !crate::bossrules::spectating() {
+                let _ = world::repair_corrupted_shop_stock_flags(fm);
+                let outcome = world::repair_undefeated_boss_flags(fm);
+                if let Some(boss_name) = outcome.reload_boss
+                    && peers.is_empty()
+                    && !st
+                        .repair_reloaded
+                        .get(boss_name)
+                        .is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_secs(60))
+                    && st.pending_repair_reload.is_none()
+                    && game::last_idol() > 0
+                {
+                    st.pending_repair_reload = Some((boss_name, now));
+                    st.repair_warp.reset();
+                    log::line(&format!(
+                        "own world: queued clean Idol reload after repairing loaded boss '{boss_name}' (restored={}, cleared={})",
+                        outcome.restored, outcome.cleared
+                    ));
+                    let msg = if outcome.restored > 0 {
+                        format!("Restored defeated {boss_name} world state — reloading cleanly at Idol.")
+                    } else {
+                        format!("Repaired corrupted {boss_name} world state — reloading cleanly at Idol.")
+                    };
+                    crate::dialog::game_notice(
+                        msg,
+                        crate::dialog::Importance::Important,
+                        8,
+                    );
+                }
+            }
+            if let Some((boss_name, queued_at)) = st.pending_repair_reload {
+                let idol = game::last_idol();
+                if idol <= 0 || !peers.is_empty() || now.saturating_duration_since(queued_at) > Duration::from_secs(30) {
+                    st.pending_repair_reload = None;
+                    st.repair_warp.reset();
+                } else {
+                    match st.repair_warp.poll(in_world_for) {
+                        WarpGate::Go => {
+                            st.pending_repair_reload = None;
+                            st.repair_reloaded.insert(boss_name, now);
+                            game::warp_to_idol(idol);
+                            return true;
+                        }
+                        WarpGate::Wait => {}
+                        WarpGate::GaveUp => {
+                            st.pending_repair_reload = None;
+                            st.repair_reloaded.insert(boss_name, now);
+                        }
+                    }
+                }
+            }
             return false;
         }
         st.quest_baseline(fm, in_world_for, now);
-        st.pump(player, &anims, in_world_for >= QUEST_LOAD_SETTLE, now);
+        st.pump(fm, player, &anims, in_world_for >= QUEST_LOAD_SETTLE, now);
         st.fold_and_save(fm, now);
         if net::link() == Link::ClientConnected {
             st.no_client_since = None;
@@ -1921,7 +2137,7 @@ pub fn on_frame(player: Chr, anim: Option<i32>, peers: &PeerSet, in_world_for: D
                 // Merge: written only where a real load follows (live v6.1: written in
                 // the world, then the reload; the result was an idol that threw the player
                 // out). Normally on a loading frame of this reload (`on_loading`).
-                fold(fm, a);
+                fold(fm, a, &st.adopted_host_bosses);
                 let (idol, why) = st.reload_idol(fm);
                 let titles = crate::items::title_count();
                 // Write the restored own-world flags into FlagMan immediately before triggering
@@ -2452,5 +2668,57 @@ mod tests {
         assert!(!cross_phase_keeps_flag(normal, shura, 71_110_020));
         assert!(cross_phase_keeps_flag(normal, burning, 9301));
         assert!(cross_phase_keeps_flag(shura, shura, 8305));
+    }
+
+    #[test]
+    fn sanitize_undefeated_boss_flags_clears_stale_ape_flag_only_when_undefeated() {
+        // 9304 = Guardian Ape defeat flag (off), 11700800 = Ape entity persistent flag (stale on).
+        let mut recs = vec![rec(9000, &[]), rec(11_700_000, &[11_700_800])];
+        let cleared = sanitize_undefeated_boss_flags(&mut recs);
+        assert_eq!(cleared, 1);
+        assert!(!flag_in(&index(&recs), 11_700_800));
+
+        // When 9304 is true (Ape already defeated), 11700800 must stay set.
+        let mut defeated_recs = vec![rec(9000, &[9304]), rec(11_700_000, &[11_700_800])];
+        let cleared2 = sanitize_undefeated_boss_flags(&mut defeated_recs);
+        assert_eq!(cleared2, 0);
+        assert!(flag_in(&index(&defeated_recs), 11_700_800));
+    }
+
+    #[test]
+    fn sanitize_defeated_guardian_ape_completes_entity_flags_instead_of_unkilling() {
+        // 9304 on while 11700800 is off and 11700801 is off: completes entity flags & keeps 9304 ON.
+        let mut split_recs = vec![rec(8000, &[]), rec(9000, &[9304]), rec(11_700_000, &[])];
+        let changed = sanitize_undefeated_boss_flags(&mut split_recs);
+        assert_eq!(changed, 3);
+        let idx = index(&split_recs);
+        assert!(flag_in(&idx, 9304));
+        assert!(flag_in(&idx, 8303));
+        assert!(flag_in(&idx, 11_700_800));
+        assert!(flag_in(&idx, 11_700_801));
+
+        // If Headless Ape (9307) is already defeated, 9304 & 8303 must be preserved.
+        let mut successor_recs =
+            vec![rec(8000, &[8303]), rec(9000, &[9304, 9307]), rec(11_700_000, &[11_700_800, 11_700_850])];
+        let changed_succ = sanitize_undefeated_boss_flags(&mut successor_recs);
+        assert_eq!(changed_succ, 0);
+        let idx_succ = index(&successor_recs);
+        assert!(flag_in(&idx_succ, 9304));
+        assert!(flag_in(&idx_succ, 8303));
+    }
+
+    #[test]
+    fn adopted_host_bosses_are_preserved_even_when_already_in_baseline() {
+        let backup = vec![rec(9000, &[9301])]; // Client only had Gyoubu (9301)
+        let mut progress = BTreeSet::new();
+        let adopted: HashSet<u32> = [9301, 9303, 9304].into_iter().collect();
+        let live: HashSet<u32> = [9301, 9303, 9304].into_iter().collect();
+        let out = collect_adopted_boss_flags(&adopted, Some(0), Some(0x200), &backup, &progress, |id| live.contains(&id));
+        // 9301 was already in backup so skipped; 9303 and 9304 adopted!
+        let out_set: HashSet<u32> = out.into_iter().collect();
+        assert_eq!(out_set, [9303, 9304].into_iter().collect());
+        progress.extend(out_set);
+        // Once in progress, subsequent folds do not re-emit them.
+        assert!(collect_adopted_boss_flags(&adopted, Some(0), Some(0x200), &backup, &progress, |id| live.contains(&id)).is_empty());
     }
 }

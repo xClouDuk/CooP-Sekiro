@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use crate::{game, hook, log, settings, tuning};
 
 const TEX_CREATE_RVA: usize = 0x71B750;
+pub const PVP_ICON: u16 = 901;
 /// `push rbp; push rbx; push rsi; push rdi; push r12; push r13` (9 bytes, no RIP-relative).
 const TEX_CREATE_PROLOGUE: [u8; 9] = [0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55];
 /// How long `install_early` waits for the function bytes to appear (code unpacking).
@@ -373,8 +374,8 @@ mod tests {
     #[test]
     fn embedded_blob_parses_and_covers_hi_and_low() {
         let cells = parse_blob(BLOB).expect("blob");
-        assert_eq!(cells.len(), 6);
-        for id in [251, 552, 962] {
+        assert_eq!(cells.len(), 8);
+        for id in [251, 552, 901, 962] {
             let sizes: Vec<_> = cells.iter().filter(|c| c.icon_id == id).map(|c| (c.width, c.height)).collect();
             assert_eq!(sizes.len(), 2, "icon {id}: one hi and one low record");
         }

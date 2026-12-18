@@ -156,7 +156,7 @@ pub fn compare(ours: &Info, theirs: &Info) -> Vec<Finding> {
     if differs("enemy_mode") {
         out.push(Finding { log: format!("enemy_mode differs: {}", pair("enemy_mode")), notice: Some("enemy_mode differs: use the same value on both PCs.".into()) });
     }
-    for k in ["sync_art", "death_debuffs"] {
+    for k in ["sync_art", "death_debuffs", "boss_aggro_type"] {
         if differs(k) {
             out.push(Finding { log: format!("{k} differs: {} (each side uses its own)", pair(k)), notice: None });
         }
@@ -223,6 +223,7 @@ fn gather(is_host: bool) -> Info {
     put("merge_quests", tuning::merge_quests().to_string());
     put("own_world_mode", crate::ownworld::mode_name().into());
     put("death_debuffs", (tuning::DEATH_DEBUFFS.load(std::sync::atomic::Ordering::Relaxed) as u8).to_string());
+    put("boss_aggro_type", tuning::boss_aggro_name(tuning::boss_aggro_type()).into());
     let p = |a: &std::sync::atomic::AtomicU32| a.load(std::sync::atomic::Ordering::Relaxed);
     put(
         "scale",

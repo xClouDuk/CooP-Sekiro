@@ -229,7 +229,43 @@ fn post(f: impl FnOnce(&mut Commands)) {
 /// 1.3.6-beta: Verified boss/miniboss/Great Serpent/Raven deathblow & single-player lockout
 /// hardening (client stealth/event claims on untouched minibosses & c5010, Type-5 deathblow
 /// guard, long-throw lock extension up to 12 s) and player-to-player consumable/upgrade item drop & pickup.
-pub const MOD_VERSION: &str = "1.3.6-beta";
+/// 1.4.0-beta: Added toggleable mutual PvP via Crimson Thread (randomized katana blade flame
+/// visuals synced to all players, per-peer Team 19 mutual friendly fire, normal idol respawn on
+/// PvP death, and Shinobi Firecracker exclusion from player-vs-player hits); added configurable
+/// Boss Aggro Type in Coop Settings.
+/// 1.4.1-beta: Fixed Great Serpent local ownership so all players get the deathblow prompt;
+/// added boss gauge HUD sync/restoration (`EV_BOSS_GAUGE` / `SetBossGaugeImpl`); flushed
+/// pre-throw pose frames on remote throws for reliable deathblow animation sync; sanitized
+/// repurposed goods rows early and isolated skill/unlock goods from auto-reconcile; and fixed
+/// multi-phase boss transitions (Lady Butterfly P1->P2 dormancy, HP=0 intermediate handoff, and
+/// final-boss deathblow ownership).
+/// 1.4.2-beta: Full 17-boss & 30-miniboss co-op pass: added 1-orb miniboss tracking across
+/// scaling, ownership, stealth/plunge, gauge restoration, spectating, and `BULK_BOSS_DROP`
+/// (`entity_id` vs `FieldInsHandle` split); bypassed `NoDeath` clamps on non-ForceDead boss
+/// kills so EMEVD death transitions fire reliably; added combat-kill `AwardItemLot` windows
+/// (miniboss skills & Headless Ape centipede severance); widened arena aggro/gauge ranges;
+/// guarded invisible Monkeys Draw bits & dual Headless Ape gauges; and isolated Reflections
+/// / Gauntlets (`game::remnant()`) from real-world persistence.
+/// 1.4.2.1-beta: Fixed Guardian Ape Phase-2 infinite-deathblow softlock recovery: atomically
+/// folded boss defeat and entity completion flags together, guarded `GaugeOff` against Phase-1
+/// fake deaths, added earlier (`2 s`) and Idol-rest world repair with one-shot clean Idol
+/// reload, added offline split-brain sanitization for interrupted co-op restores, and added
+/// live in-arena Phase-2 loop detection/flag reset + `0x05` `NoDeath`/`NoDead` clear.
+/// 1.4.2.2-beta: Fixed O(N^2) multiplayer lag by caching `boss_state()` handles and adding an
+/// O(1) non-dormant fast path to `dormant_phase_now`; stopped `repair_undefeated_boss_flags` and
+/// `sanitize_undefeated_boss_flags` from wiping defeated boss flags (`93xx`) and added automatic
+/// self-healing for saves damaged by v1.4.2.1; eliminated Guardian Ape Phase-2 false-positive
+/// softlock clears; and added client Idol-rest boss key-item catchup favoring host progression.
+/// 1.4.2.3-beta: Restored per-player shop isolation via resolved flag-record matching across live
+/// sync, join snapshots, and own-world restores plus automatic shop restock self-repair for
+/// unowned permanent shop items (`Floating Passage Text`, skill texts, refillable gourds); kept
+/// bossgate fight-start/fog-wall flags held until fight end (and prevented synthetic restored boss
+/// gauges from firing `EV_BOSS(1)`) so late-joining clients can enter boss fog gates freely;
+/// respected `grayout_eventflag_id` in idol lighting plus auto-cleared stuck grayouts on Idol rest
+/// so Ashina Castle invasion idols unlock and remain travelable; and added authoritative owner
+/// boss-position heartbeats + `UpdateCoords` snap/visibility/LOD recovery so clipped or desynced
+/// bosses (e.g., Great Shinobi Owl backflipping through arena walls) immediately snap back visible.
+pub const MOD_VERSION: &str = "1.4.2.3-beta";
 
 const YELLOW: [f32; 4] = [1.0, 0.85, 0.3, 1.0];
 /// Nameplate: full opacity up to this distance, then slowly lighter.
@@ -899,8 +935,18 @@ impl Panel {
                     ui.slider("Boss posture %", 0, 1000, &mut v);
                     d.boss_posture = menu::clamp_pct(v as i64);
                     mark(ui, 4);
-                    ui.checkbox("Death debuff (-10 % max HP/posture per death)", &mut d.death_debuffs);
+                    let aggro_label = match d.boss_aggro {
+                        1 => "Boss aggro: DPS",
+                        2 => "Boss aggro: Closest",
+                        3 => "Boss aggro: Random",
+                        _ => "Boss aggro: Default",
+                    };
+                    if ui.button(aggro_label) {
+                        d.boss_aggro = (d.boss_aggro + 1) % 4;
+                    }
                     mark(ui, 5);
+                    ui.checkbox("Death debuff (-10 % max HP/posture per death)", &mut d.death_debuffs);
+                    mark(ui, 6);
                     if editable && ui.button("Apply") {
                         apply = true;
                     }
@@ -1000,6 +1046,324 @@ fn read_camera() -> Option<Camera> {
 }
 
 
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn mul3(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm3(a: [f32; 3]) -> [f32; 3] {
+    let l = dot3(a, a).sqrt();
+    if l > 1e-6 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 1.0, 0.0] }
+}
+
+const POUCH_SEGS: usize = 16;
+
+/// Outer 3D solid-of-revolution profile `(y_m, radius_m, albedo_rgb, fold_amp)` matching vanilla loot pouches.
+const POUCH_OUTER_RINGS: [(f32, f32, [f32; 3], f32); 11] = [
+    (0.004, 0.056, [0.38, 0.22, 0.06], 0.015),
+    (0.022, 0.080, [0.58, 0.35, 0.09], 0.025),
+    (0.055, 0.090, [0.76, 0.49, 0.14], 0.030),
+    (0.094, 0.089, [0.88, 0.61, 0.18], 0.035),
+    (0.132, 0.075, [0.94, 0.70, 0.23], 0.055),
+    (0.162, 0.044, [0.88, 0.63, 0.20], 0.095),
+    (0.172, 0.033, [0.72, 0.48, 0.14], 0.110),
+    (0.186, 0.033, [0.80, 0.56, 0.17], 0.120),
+    (0.208, 0.049, [0.98, 0.80, 0.32], 0.145),
+    (0.226, 0.052, [1.00, 0.89, 0.48], 0.160),
+    (0.236, 0.044, [1.00, 0.94, 0.62], 0.140),
+];
+
+/// Braided dark-bronze drawstring cord rings wrapped outside the cinched waist.
+const POUCH_CORD_RINGS: [(f32, f32, [f32; 3], f32); 2] = [
+    (0.171, 0.039, [0.24, 0.13, 0.04], 0.030),
+    (0.185, 0.039, [0.28, 0.16, 0.06], 0.030),
+];
+
+/// Inner throat funnel rings (ascending Y) visible when looking down into the glowing pouch mouth.
+const POUCH_INNER_RINGS: [(f32, f32, [f32; 3], f32); 2] = [
+    (0.180, 0.022, [1.00, 0.97, 0.78], 0.040),
+    (0.236, 0.044, [1.00, 0.94, 0.62], 0.140),
+];
+
+struct Quad3D {
+    p: [[f32; 3]; 4],
+    col: [f32; 4],
+    dist2: f32,
+}
+
+fn pouch_pleat_mod(theta: f32, base_yaw: f32) -> (f32, f32) {
+    let rel = theta - base_yaw;
+    let w = 0.72 * (7.0 * rel).cos() + 0.28 * (3.0 * rel + 1.1).sin();
+    let ao = 1.0 - 0.11 * (0.5 - 0.5 * w);
+    (w, ao)
+}
+
+fn pouch_ring_vertex(origin: [f32; 3], base_yaw: f32, ring: (f32, f32, [f32; 3], f32), seg: usize) -> ([f32; 3], f32) {
+    let theta = base_yaw + (seg as f32) * std::f32::consts::TAU / (POUCH_SEGS as f32);
+    let (w, ao) = pouch_pleat_mod(theta, base_yaw);
+    let r = ring.1 * (1.0 + ring.3 * w);
+    (
+        [origin[0] + r * theta.cos(), origin[1] + ring.0, origin[2] + r * theta.sin()],
+        ao,
+    )
+}
+
+fn pouch_belly_radius(y_rel: f32) -> f32 {
+    let pts = &POUCH_OUTER_RINGS[..6];
+    if y_rel <= pts[0].0 {
+        return pts[0].1;
+    }
+    for w in pts.windows(2) {
+        if y_rel <= w[1].0 {
+            let t = (y_rel - w[0].0) / (w[1].0 - w[0].0).max(1e-4);
+            return w[0].1 + (w[1].1 - w[0].1) * t;
+        }
+    }
+    pts[pts.len() - 1].1
+}
+
+fn shade_pouch_quad(
+    center: [f32; 3],
+    n: [f32; 3],
+    base_rgb: [f32; 3],
+    ao: f32,
+    origin: [f32; 3],
+    cam_pos: [f32; 3],
+    pulse: f32,
+) -> Option<(f32, [f32; 4])> {
+    let to_cam = sub3(cam_pos, center);
+    let dist2 = dot3(to_cam, to_cam);
+    let view_dir = norm3(to_cam);
+    let view_dot = dot3(n, view_dir);
+    if view_dot <= -0.02 {
+        return None;
+    }
+    let flame_src = [origin[0], origin[1] + 0.27, origin[2]];
+    let l_flame = norm3(sub3(flame_src, center));
+    let flame_diff = dot3(n, l_flame).max(0.0);
+    let l_sky = norm3([0.38, 0.85, 0.36]);
+    let sky_diff = dot3(n, l_sky).max(0.0);
+    let lit = (0.42 + 0.40 * sky_diff + 0.34 * flame_diff * pulse) * ao;
+    let rim = (1.0 - view_dot.clamp(0.0, 1.0)).powi(2) * n[1].max(0.0) * 0.22 * pulse;
+    let col = [
+        (base_rgb[0] * lit + rim).clamp(0.0, 1.0),
+        (base_rgb[1] * lit + rim * 0.85).clamp(0.0, 1.0),
+        (base_rgb[2] * lit + rim * 0.35).clamp(0.0, 1.0),
+        1.0,
+    ];
+    Some((dist2, col))
+}
+
+fn push_ring_band_quads(
+    out: &mut Vec<Quad3D>,
+    origin: [f32; 3],
+    base_yaw: f32,
+    rings: &[(f32, f32, [f32; 3], f32)],
+    inward: bool,
+    cam_pos: [f32; 3],
+    pulse: f32,
+) {
+    for r_pair in rings.windows(2) {
+        let (r0, r1) = (r_pair[0], r_pair[1]);
+        let mid_rgb = [
+            (r0.2[0] + r1.2[0]) * 0.5,
+            (r0.2[1] + r1.2[1]) * 0.5,
+            (r0.2[2] + r1.2[2]) * 0.5,
+        ];
+        for s in 0..POUCH_SEGS {
+            let s_next = (s + 1) % POUCH_SEGS;
+            let (p00, ao00) = pouch_ring_vertex(origin, base_yaw, r0, s);
+            let (p10, ao10) = pouch_ring_vertex(origin, base_yaw, r0, s_next);
+            let (p11, ao11) = pouch_ring_vertex(origin, base_yaw, r1, s_next);
+            let (p01, ao01) = pouch_ring_vertex(origin, base_yaw, r1, s);
+            let center = mul3(add3(add3(p00, p10), add3(p11, p01)), 0.25);
+            let e_theta = sub3(p10, p00);
+            let e_y = sub3(p01, p00);
+            let n = if inward {
+                norm3(cross3(e_theta, e_y))
+            } else {
+                norm3(cross3(e_y, e_theta))
+            };
+            let ao = (ao00 + ao10 + ao11 + ao01) * 0.25;
+            if let Some((dist2, col)) = shade_pouch_quad(center, n, mid_rgb, ao, origin, cam_pos, pulse) {
+                out.push(Quad3D { p: [p00, p10, p11, p01], col, dist2 });
+            }
+        }
+    }
+}
+
+fn draw_3d_curved_seal(
+    dl: &hudhook::imgui::DrawListMut<'_>,
+    m: &[[f32; 4]; 4],
+    fov: f32,
+    vp: [f32; 2],
+    origin: [f32; 3],
+    base_yaw: f32,
+    theta0: f32,
+    cam_pos: [f32; 3],
+    pulse: f32,
+) {
+    let y_seal = 0.090f32;
+    let r_center = pouch_belly_radius(y_seal);
+    let seal_center = [
+        origin[0] + r_center * theta0.cos(),
+        origin[1] + y_seal,
+        origin[2] + r_center * theta0.sin(),
+    ];
+    let dir0 = [theta0.cos(), 0.0, theta0.sin()];
+    let to_cam = norm3(sub3(cam_pos, seal_center));
+    let view_dot = dot3(dir0, to_cam);
+    // Only draw the seal on the side of the 3D sack facing the camera so it never clips around the horizon.
+    if view_dot <= 0.24 {
+        return;
+    }
+
+    let seal_pt = |u: f32, v: f32, proud: f32| -> Option<[f32; 2]> {
+        let y_rel = y_seal + v;
+        let theta = theta0 + u / pouch_belly_radius(y_rel).max(0.03);
+        let (w, _) = pouch_pleat_mod(theta, base_yaw);
+        let rad = pouch_belly_radius(y_rel) * (1.0 + 0.035 * w) + proud;
+        let wp = [
+            origin[0] + rad * theta.cos(),
+            origin[1] + y_rel,
+            origin[2] + rad * theta.sin(),
+        ];
+        project_unclipped(m, fov, vp, wp)
+    };
+
+    let Some(c_px) = seal_pt(0.0, 0.0, 0.0038) else { return };
+    let l_flame = norm3(sub3([origin[0], origin[1] + 0.27, origin[2]], seal_center));
+    let l_sky = norm3([0.38, 0.85, 0.36]);
+    let lit = (0.50 + 0.35 * dot3(dir0, l_sky).max(0.0) + 0.25 * dot3(dir0, l_flame).max(0.0) * pulse).min(1.0);
+
+    const N_DISK: usize = 16;
+    let mut ring_outer = [[0.0f32; 2]; N_DISK];
+    let mut ring_inner = [[0.0f32; 2]; N_DISK];
+    for i in 0..N_DISK {
+        let a = (i as f32) * std::f32::consts::TAU / (N_DISK as f32);
+        let (ca, sa) = (a.cos(), a.sin());
+        let Some(po) = seal_pt(0.034 * ca, 0.034 * sa, 0.0028) else { return };
+        let Some(pi) = seal_pt(0.028 * ca, 0.028 * sa, 0.0034) else { return };
+        ring_outer[i] = po;
+        ring_inner[i] = pi;
+    }
+    for i in 0..N_DISK {
+        let j = (i + 1) % N_DISK;
+        dl.add_triangle(c_px, ring_outer[i], ring_outer[j], [0.14, 0.11, 0.08, 0.98])
+            .filled(true)
+            .build();
+    }
+    let paper_col = [0.96 * lit, 0.92 * lit, 0.82 * lit, 0.99];
+    for i in 0..N_DISK {
+        let j = (i + 1) % N_DISK;
+        dl.add_triangle(c_px, ring_inner[i], ring_inner[j], paper_col)
+            .filled(true)
+            .build();
+    }
+
+    // Minimal inked stamp glyph mapped onto the 3D curved paper surface.
+    let ink_col = [0.34 * lit, 0.28 * lit, 0.21 * lit, 0.72];
+    let strokes = [
+        ((-0.011, 0.010), (0.011, 0.010)),
+        ((0.0, 0.012), (0.0, -0.013)),
+        ((-0.010, -0.002), (0.010, -0.002)),
+        ((-0.009, -0.012), (0.009, -0.012)),
+    ];
+    for (p0, p1) in strokes {
+        if let (Some(a), Some(b)) = (seal_pt(p0.0, p0.1, 0.0040), seal_pt(p1.0, p1.1, 0.0040)) {
+            dl.add_line(a, b, ink_col).thickness(1.2).build();
+        }
+    }
+}
+
+/// Computes orthonormal 3D `(forward, wing_right, up)` basis for a butterfly flying along `tangent`.
+fn butterfly_frame(tangent: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let fwd = norm3(tangent);
+    let world_up = if fwd[1].abs() > 0.92 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let wing_right = norm3(cross3(fwd, world_up));
+    let true_up = norm3(cross3(wing_right, fwd));
+    (fwd, wing_right, true_up)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_butterfly_3d(
+    dl: &hudhook::imgui::DrawListMut<'_>,
+    m: &[[f32; 4]; 4],
+    fov: f32,
+    vp: [f32; 2],
+    b_pos: [f32; 3],
+    tangent: [f32; 3],
+    flap_rad: f32,
+) {
+    let (fwd, wing_right, true_up) = butterfly_frame(tangent);
+    let (cf, sf) = (flap_rad.cos(), flap_rad.sin());
+    let span_r = add3(mul3(wing_right, cf), mul3(true_up, sf));
+    let span_l = add3(mul3(wing_right, -cf), mul3(true_up, sf));
+
+    let Some(body_px) = project_unclipped(m, fov, vp, b_pos) else { return };
+    if let Some(wing_px) = project_unclipped(m, fov, vp, add3(b_pos, mul3(wing_right, 0.036))) {
+        let glow_r = (wing_px[0] - body_px[0]).hypot(wing_px[1] - body_px[1]).clamp(2.0, 14.0);
+        dl.add_circle(body_px, glow_r * 0.85, [1.00, 0.90, 0.50, 0.16])
+            .filled(true)
+            .num_segments(10)
+            .build();
+    }
+
+    let fore_col = [1.00, 0.97, 0.86, 0.92];
+    let hind_col = [1.00, 0.91, 0.62, 0.78];
+    for dir in [span_l, span_r] {
+        let fw_root0 = add3(b_pos, mul3(fwd, 0.011));
+        let fw_root1 = add3(b_pos, mul3(fwd, -0.003));
+        let fw_tip = add3(b_pos, add3(mul3(dir, 0.036), mul3(fwd, 0.021)));
+        let fw_edge = add3(b_pos, add3(mul3(dir, 0.029), mul3(fwd, -0.005)));
+        if let (Some(q0), Some(q1), Some(q2), Some(q3)) = (
+            project_unclipped(m, fov, vp, fw_root0),
+            project_unclipped(m, fov, vp, fw_tip),
+            project_unclipped(m, fov, vp, fw_edge),
+            project_unclipped(m, fov, vp, fw_root1),
+        ) {
+            draw_filled_quad(dl, q0, q1, q2, q3, fore_col);
+        }
+
+        let hw_root = add3(b_pos, mul3(fwd, -0.002));
+        let hw_outer = add3(b_pos, add3(mul3(dir, 0.025), mul3(fwd, -0.007)));
+        let hw_back = add3(b_pos, add3(mul3(dir, 0.015), mul3(fwd, -0.024)));
+        if let (Some(h0), Some(h1), Some(h2)) = (
+            project_unclipped(m, fov, vp, hw_root),
+            project_unclipped(m, fov, vp, hw_outer),
+            project_unclipped(m, fov, vp, hw_back),
+        ) {
+            dl.add_triangle(h0, h1, h2, hind_col).filled(true).build();
+        }
+    }
+
+    if let (Some(head), Some(tail)) = (
+        project_unclipped(m, fov, vp, add3(b_pos, mul3(fwd, 0.014))),
+        project_unclipped(m, fov, vp, add3(b_pos, mul3(fwd, -0.014))),
+    ) {
+        dl.add_line(head, tail, [0.55, 0.42, 0.20, 0.75]).thickness(1.1).build();
+    }
+}
+
 impl Overlay {
     fn draw_item_drops(&self, ui: &Ui, snap: &crate::itemdrop::UiSnapshot) {
         if !snap.connected || (snap.markers.is_empty() && snap.nearby_drop.is_none()) {
@@ -1026,7 +1390,6 @@ impl Overlay {
                     + (wp[2] - cam_pos[2]) * cam_fwd[2]
             };
 
-            // Keep horizontal billboard right vector upright around world Y so the pouch stands naturally.
             let xz_len = cam_right[0].hypot(cam_right[2]);
             let right_xz = if xz_len > 1e-3 {
                 [cam_right[0] / xz_len, 0.0, cam_right[2] / xz_len]
@@ -1035,7 +1398,7 @@ impl Overlay {
             };
 
             // Project and sort markers back-to-front so nearer loot draws cleanly over farther loot.
-            let mut visible: Vec<(f32, &crate::itemdrop::DropMarker, [f32; 2])> = snap
+            let mut visible: Vec<(f32, &crate::itemdrop::DropMarker)> = snap
                 .markers
                 .iter()
                 .filter_map(|mk| {
@@ -1043,287 +1406,176 @@ impl Overlay {
                     if cz < cam.near {
                         return None;
                     }
-                    let anchor_pt = project(&m, fov, [w, h], [mk.pos[0], mk.pos[1] + 0.14, mk.pos[2]])
+                    project(&m, fov, [w, h], [mk.pos[0], mk.pos[1] + 0.14, mk.pos[2]])
                         .or_else(|| project(&m, fov, [w, h], [mk.pos[0], mk.pos[1] + 0.65, mk.pos[2]]))?;
-                    Some((cz, mk, anchor_pt))
+                    Some((cz, mk))
                 })
                 .collect();
             visible.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-            for (cz, mk, [anchor_sx, anchor_sy]) in visible {
+            let mut sack_quads: Vec<Quad3D> = Vec::with_capacity(POUCH_SEGS * 14);
+            for (cz, mk) in visible {
                 let p = mk.pos;
                 let seed = (mk.drop_id as u32 % 997) as f32 * 0.017;
+                let base_yaw = ((mk.drop_id as u32 % 360) as f32).to_radians();
                 let pulse = 0.88 + 0.12 * (t_sec * 2.4 + seed).sin();
 
-                let pouch_z = (cz - 0.09).max(cam.near);
-                if crate::depth::push_depth_begin(pouch_z, cam.near, cam.far, 0.06) {
+                let pouch_z = (cz - 0.10).max(cam.near);
+                if crate::depth::push_depth_begin(pouch_z, cam.near, cam.far, 0.07) {
                     depth_started = true;
                 }
 
-                let to_cam_x = cam_pos[0] - p[0];
-                let to_cam_z = cam_pos[2] - p[2];
-                let to_cam_len = to_cam_x.hypot(to_cam_z);
-                let to_cam_xz = if to_cam_len > 1e-3 {
-                    [to_cam_x / to_cam_len, 0.0, to_cam_z / to_cam_len]
-                } else {
-                    [0.0, 0.0, 1.0]
-                };
-
-                // Soft oval ground shadow directly under the golden cloth pouch.
-                if let Some(sc) = project_unclipped(&m, fov, [w, h], [p[0], p[1] + 0.005, p[2]]) {
-                    let mut ring = [None; 8];
+                // Soft oval ground contact shadow directly under the 3D cloth pouch.
+                if let Some(sc) = project_unclipped(&m, fov, [w, h], [p[0], p[1] + 0.004, p[2]]) {
+                    let mut ring = [None; 12];
                     for (i, slot) in ring.iter_mut().enumerate() {
-                        let a = (i as f32) * std::f32::consts::TAU / 8.0;
-                        let wp = [p[0] + a.cos() * 0.125, p[1] + 0.005, p[2] + a.sin() * 0.105];
+                        let a = (i as f32) * std::f32::consts::TAU / 12.0;
+                        let wp = [p[0] + a.cos() * 0.120, p[1] + 0.004, p[2] + a.sin() * 0.115];
                         *slot = project_unclipped(&m, fov, [w, h], wp);
                     }
-                    for i in 0..8 {
-                        if let (Some(a), Some(b)) = (ring[i], ring[(i + 1) % 8]) {
+                    for i in 0..12 {
+                        if let (Some(a), Some(b)) = (ring[i], ring[(i + 1) % 12]) {
                             dl.add_triangle(sc, a, b, [0.0, 0.0, 0.0, 0.44]).filled(true).build();
                         }
                     }
                 }
 
-                // Warm golden-amber cloth loot pouch silhouette (vanilla Sekiro ground loot proportions).
-                let pouch_rings: [(f32, f32, [f32; 3]); 7] = [
-                    (0.006, 0.056, [0.52, 0.31, 0.08]), // grounded amber base
-                    (0.044, 0.085, [0.78, 0.50, 0.14]), // lower honey-gold belly
-                    (0.098, 0.087, [0.90, 0.63, 0.18]), // mid belly (paper seal)
-                    (0.146, 0.066, [0.96, 0.74, 0.24]), // upper sunlit gold shoulder
-                    (0.176, 0.032, [0.82, 0.56, 0.16]), // cinched bronze-gold neck
-                    (0.208, 0.052, [1.00, 0.84, 0.34]), // flared bright gathered top
-                    (0.238, 0.036, [1.00, 0.90, 0.48]), // radiant top edge lit by flame
-                ];
-                let mut proj_rings: [Option<[[f32; 2]; 4]>; 7] = [None; 7];
-                for (r_idx, &(yo, hw, _)) in pouch_rings.iter().enumerate() {
-                    let y = p[1] + yo;
-                    let fracs = [-1.0f32, -0.45, 0.45, 1.0];
-                    let mut pts = [[0.0f32; 2]; 4];
-                    let mut ok = true;
-                    for (j, &f) in fracs.iter().enumerate() {
-                        let wp = [
-                            p[0] + right_xz[0] * (hw * f),
-                            y,
-                            p[2] + right_xz[2] * (hw * f),
-                        ];
-                        if let Some(sp) = project_unclipped(&m, fov, [w, h], wp) {
-                            pts[j] = sp;
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        proj_rings[r_idx] = Some(pts);
-                    }
-                }
-                for r_idx in 0..(pouch_rings.len() - 1) {
-                    if let (Some(lo), Some(hi)) = (proj_rings[r_idx], proj_rings[r_idx + 1]) {
-                        let (_, _, rgb0) = pouch_rings[r_idx];
-                        let (_, _, rgb1) = pouch_rings[r_idx + 1];
-                        let mid = [
-                            (rgb0[0] + rgb1[0]) * 0.5,
-                            (rgb0[1] + rgb1[1]) * 0.5,
-                            (rgb0[2] + rgb1[2]) * 0.5,
-                        ];
-                        let col_l = [mid[0] * 0.68, mid[1] * 0.54, mid[2] * 0.36, 0.97];
-                        let col_c = [mid[0], mid[1], mid[2], 0.98];
-                        let col_r = [mid[0] * 0.78, mid[1] * 0.64, mid[2] * 0.44, 0.97];
-                        draw_filled_quad(&dl, lo[0], lo[1], hi[1], hi[0], col_l);
-                        draw_filled_quad(&dl, lo[1], lo[2], hi[2], hi[1], col_c);
-                        draw_filled_quad(&dl, lo[2], lo[3], hi[3], hi[2], col_r);
-                    }
-                }
-                // Warm dark-bronze tie cord around the neck (y = 0.170..0.184).
-                if let (Some(c0), Some(c1), Some(c2), Some(c3)) = (
-                    project_unclipped(&m, fov, [w, h], [p[0] - right_xz[0] * 0.038, p[1] + 0.170, p[2] - right_xz[2] * 0.038]),
-                    project_unclipped(&m, fov, [w, h], [p[0] + right_xz[0] * 0.038, p[1] + 0.170, p[2] + right_xz[2] * 0.038]),
-                    project_unclipped(&m, fov, [w, h], [p[0] + right_xz[0] * 0.038, p[1] + 0.184, p[2] + right_xz[2] * 0.038]),
-                    project_unclipped(&m, fov, [w, h], [p[0] - right_xz[0] * 0.038, p[1] + 0.184, p[2] - right_xz[2] * 0.038]),
-                ) {
-                    draw_filled_quad(&dl, c0, c1, c2, c3, [0.26, 0.15, 0.05, 0.96]);
-                }
-                // Warm dark-amber outer silhouette edge lines.
-                let outline_col = [0.22, 0.13, 0.04, 0.78];
-                for r_idx in 0..(pouch_rings.len() - 1) {
-                    if let (Some(lo), Some(hi)) = (proj_rings[r_idx], proj_rings[r_idx + 1]) {
-                        dl.add_line(lo[0], hi[0], outline_col).thickness(1.1).build();
-                        dl.add_line(lo[3], hi[3], outline_col).thickness(1.1).build();
+                // True 3D cloth sack mesh of revolution + braided drawstring cord + glowing inner throat.
+                sack_quads.clear();
+                push_ring_band_quads(&mut sack_quads, p, base_yaw, &POUCH_OUTER_RINGS, false, cam_pos, pulse);
+                push_ring_band_quads(&mut sack_quads, p, base_yaw, &POUCH_CORD_RINGS, false, cam_pos, pulse);
+                push_ring_band_quads(&mut sack_quads, p, base_yaw, &POUCH_INNER_RINGS, true, cam_pos, pulse);
+                sack_quads.sort_by(|a, b| b.dist2.total_cmp(&a.dist2));
+                for q in &sack_quads {
+                    if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                        project_unclipped(&m, fov, [w, h], q.p[0]),
+                        project_unclipped(&m, fov, [w, h], q.p[1]),
+                        project_unclipped(&m, fov, [w, h], q.p[2]),
+                        project_unclipped(&m, fov, [w, h], q.p[3]),
+                    ) {
+                        draw_filled_quad(&dl, p0, p1, p2, p3, q.col);
                     }
                 }
 
-                // Crisp circular white paper seal medallion on the front belly of the pouch.
-                let seal_world = [
-                    p[0] + to_cam_xz[0] * 0.025,
-                    p[1] + 0.092,
-                    p[2] + to_cam_xz[2] * 0.025,
-                ];
-                if let Some(seal_px) = project_unclipped(&m, fov, [w, h], seal_world) {
-                    let seal_edge = [
-                        seal_world[0] + right_xz[0] * 0.043,
-                        seal_world[1],
-                        seal_world[2] + right_xz[2] * 0.043,
-                    ];
-                    let r_seal = project_unclipped(&m, fov, [w, h], seal_edge)
-                        .map(|sp| (sp[0] - seal_px[0]).hypot(sp[1] - seal_px[1]))
-                        .unwrap_or(0.0);
-                    if r_seal >= 1.4 {
-                        let r_seal = r_seal.min(24.0);
-                        dl.add_circle(seal_px, r_seal, [0.14, 0.11, 0.08, 0.96])
-                            .filled(true)
-                            .num_segments(18)
-                            .build();
-                        dl.add_circle(seal_px, r_seal * 0.84, [0.95, 0.92, 0.83, 0.97])
-                            .filled(true)
-                            .num_segments(18)
-                            .build();
-                        if r_seal >= 3.2 {
-                            dl.add_circle(seal_px, r_seal * 0.28, [0.30, 0.25, 0.19, 0.60])
-                                .filled(true)
-                                .num_segments(10)
-                                .build();
-                        }
-                    }
+                // Curved 3D paper seal patch hugging the front/back belly of the sack.
+                for theta0 in [base_yaw, base_yaw + std::f32::consts::PI] {
+                    draw_3d_curved_seal(&dl, &m, fov, [w, h], p, base_yaw, theta0, cam_pos, pulse);
                 }
 
                 // Warm golden radiant glow blooming from the pouch mouth.
-                let neck_world = [p[0], p[1] + 0.228, p[2]];
+                let neck_world = [p[0], p[1] + 0.220, p[2]];
                 if let Some(neck_px) = project_unclipped(&m, fov, [w, h], neck_world) {
                     let side_world = [
-                        neck_world[0] + right_xz[0] * 0.13,
+                        neck_world[0] + right_xz[0] * 0.11,
                         neck_world[1],
-                        neck_world[2] + right_xz[2] * 0.13,
+                        neck_world[2] + right_xz[2] * 0.11,
                     ];
                     let r_px = project_unclipped(&m, fov, [w, h], side_world)
-                        .map(|sp| ((sp[0] - neck_px[0]).hypot(sp[1] - neck_px[1])).clamp(3.0, 26.0))
-                        .unwrap_or(8.0);
-                    dl.add_circle(neck_px, r_px * 1.50, [0.96, 0.74, 0.22, 0.16 * pulse])
+                        .map(|sp| ((sp[0] - neck_px[0]).hypot(sp[1] - neck_px[1])).clamp(3.0, 24.0))
+                        .unwrap_or(7.0);
+                    dl.add_circle(neck_px, r_px * 1.45, [0.98, 0.78, 0.28, 0.15 * pulse])
                         .filled(true)
                         .num_segments(20)
                         .build();
-                    dl.add_circle(neck_px, r_px * 0.86, [1.00, 0.85, 0.35, 0.34 * pulse])
+                    dl.add_circle(neck_px, r_px * 0.80, [1.00, 0.88, 0.44, 0.32 * pulse])
                         .filled(true)
                         .num_segments(16)
                         .build();
-                    dl.add_circle(neck_px, (r_px * 0.38).max(1.8), [1.00, 0.96, 0.74, 0.68 * pulse])
+                    dl.add_circle(neck_px, (r_px * 0.36).max(1.8), [1.00, 0.97, 0.80, 0.65 * pulse])
                         .filled(true)
                         .num_segments(12)
                         .build();
                 }
 
-                // Tapered upward golden flame plume + luminous central ray (wider base -> crisp tip).
-                let beam_layers = [
-                    (5usize, 0.20f32, 0.96f32, 0.052f32, 0.095f32, 0.22f32, [0.98f32, 0.78, 0.24]),
-                    (4usize, 0.20f32, 0.88f32, 0.032f32, 0.022f32, 0.36f32, [1.00f32, 0.93, 0.58]),
+                // Multi-plane 3D vertical light plume + luminous core emerging from the pouch mouth.
+                let plume_axes = [
+                    right_xz,
+                    [1.0, 0.0, 0.0],
+                    [0.5, 0.0, 0.866],
+                    [-0.5, 0.0, 0.866],
                 ];
-                for (segs, y_bot, y_top, hw_bot, hw_top, base_alpha, rgb) in beam_layers {
-                    for s in 0..segs {
-                        let f0 = s as f32 / segs as f32;
-                        let f1 = (s + 1) as f32 / segs as f32;
-                        let sy0 = p[1] + y_bot + (y_top - y_bot) * f0;
-                        let sy1 = p[1] + y_bot + (y_top - y_bot) * f1;
-                        let w0 = hw_bot + (hw_top - hw_bot) * f0;
-                        let w1 = hw_bot + (hw_top - hw_bot) * f1;
-                        let a_mid = base_alpha * pulse * ((1.0 - f0) * (1.0 - f0) + (1.0 - f1) * (1.0 - f1)) * 0.5;
-                        let bl = [p[0] - right_xz[0] * w0, sy0, p[2] - right_xz[2] * w0];
-                        let br = [p[0] + right_xz[0] * w0, sy0, p[2] + right_xz[2] * w0];
-                        let tr = [p[0] + right_xz[0] * w1, sy1, p[2] + right_xz[2] * w1];
-                        let tl = [p[0] - right_xz[0] * w1, sy1, p[2] - right_xz[2] * w1];
-                        if let (Some(q0), Some(q1), Some(q2), Some(q3)) = (
-                            project_unclipped(&m, fov, [w, h], bl),
-                            project_unclipped(&m, fov, [w, h], br),
-                            project_unclipped(&m, fov, [w, h], tr),
-                            project_unclipped(&m, fov, [w, h], tl),
-                        ) {
-                            draw_filled_quad(&dl, q0, q1, q2, q3, [rgb[0], rgb[1], rgb[2], a_mid]);
+                let plume_layers = [
+                    (0.038f32, 0.014f32, 0.09f32, [1.00f32, 0.86, 0.42]),
+                    (0.018f32, 0.005f32, 0.22f32, [1.00f32, 0.96, 0.74]),
+                ];
+                for axis in plume_axes {
+                    for (hw_bot, hw_top, base_a, rgb) in plume_layers {
+                        for s in 0..5usize {
+                            let f0 = s as f32 / 5.0;
+                            let f1 = (s + 1) as f32 / 5.0;
+                            let sy0 = p[1] + 0.195 + 0.74 * f0;
+                            let sy1 = p[1] + 0.195 + 0.74 * f1;
+                            let w0 = hw_bot + (hw_top - hw_bot) * f0;
+                            let w1 = hw_bot + (hw_top - hw_bot) * f1;
+                            let a_mid = base_a * pulse * ((1.0 - f0) * (1.0 - f0) + (1.0 - f1) * (1.0 - f1)) * 0.5;
+                            let bl = [p[0] - axis[0] * w0, sy0, p[2] - axis[2] * w0];
+                            let br = [p[0] + axis[0] * w0, sy0, p[2] + axis[2] * w0];
+                            let tr = [p[0] + axis[0] * w1, sy1, p[2] + axis[2] * w1];
+                            let tl = [p[0] - axis[0] * w1, sy1, p[2] - axis[2] * w1];
+                            if let (Some(q0), Some(q1), Some(q2), Some(q3)) = (
+                                project_unclipped(&m, fov, [w, h], bl),
+                                project_unclipped(&m, fov, [w, h], br),
+                                project_unclipped(&m, fov, [w, h], tr),
+                                project_unclipped(&m, fov, [w, h], tl),
+                            ) {
+                                draw_filled_quad(&dl, q0, q1, q2, q3, [rgb[0], rgb[1], rgb[2], a_mid]);
+                            }
                         }
                     }
                 }
                 for s in 0..4usize {
                     let f0 = s as f32 / 4.0;
                     let f1 = (s + 1) as f32 / 4.0;
-                    let y0 = p[1] + 0.20 + 0.90 * f0;
-                    let y1 = p[1] + 0.20 + 0.90 * f1;
-                    let a_seg = 0.68 * pulse * (1.0 - (f0 + f1) * 0.5);
+                    let y0 = p[1] + 0.195 + 0.86 * f0;
+                    let y1 = p[1] + 0.195 + 0.86 * f1;
+                    let a_seg = 0.65 * pulse * (1.0 - (f0 + f1) * 0.5);
                     if let (Some(rp0), Some(rp1)) = (
                         project_unclipped(&m, fov, [w, h], [p[0], y0, p[2]]),
                         project_unclipped(&m, fov, [w, h], [p[0], y1, p[2]]),
                     ) {
-                        dl.add_line(rp0, rp1, [1.00, 0.96, 0.74, a_seg]).thickness(1.5).build();
+                        dl.add_line(rp0, rp1, [1.00, 0.97, 0.78, a_seg]).thickness(1.5).build();
                     }
                 }
 
-                // Orbiting warm cream-gold fluttering butterflies + rising golden sparkles.
+                // Three orbiting 3D 4-winged fluttering butterflies + rising golden sparkles.
                 let bfly_params: [(f32, f32, f32); 3] = [
-                    (0.15, 0.39, 0.88),
-                    (0.21, 0.62, -0.74),
-                    (0.17, 0.84, 1.06),
+                    (0.145, 0.37, 0.88),
+                    (0.205, 0.58, -0.74),
+                    (0.165, 0.79, 1.06),
                 ];
                 for (i, &(rad, y_base, speed)) in bfly_params.iter().enumerate() {
                     let phase_ang = t_sec * speed + seed + (i as f32) * 2.094;
+                    let bob_phase = t_sec * 1.9 + seed + i as f32;
                     let bx = p[0] + phase_ang.cos() * rad;
                     let bz = p[2] + phase_ang.sin() * rad;
-                    let by = p[1] + y_base + 0.065 * (t_sec * 1.9 + seed + i as f32).sin();
-                    let bw = [bx, by, bz];
-                    if let Some(bp) = project_unclipped(&m, fov, [w, h], bw) {
-                        let ref_w = [
-                            bx + right_xz[0] * 0.044,
-                            by,
-                            bz + right_xz[2] * 0.044,
-                        ];
-                        let scale = project_unclipped(&m, fov, [w, h], ref_w)
-                            .map(|sp| (sp[0] - bp[0]).hypot(sp[1] - bp[1]))
-                            .unwrap_or(0.0);
-                        if scale >= 1.5 {
-                            let s_px = scale.clamp(2.4, 13.5);
-                            let flap = 0.25 + 0.75 * (t_sec * 10.5 + seed * 3.0 + (i as f32) * 2.1).sin().abs();
-                            let wx = s_px * flap;
-                            let wy = s_px * 0.68;
-                            let tilt = 0.24 * (phase_ang.sin());
-                            let (ct, st) = (tilt.cos(), tilt.sin());
-                            let rot = |dx: f32, dy: f32| -> [f32; 2] {
-                                [bp[0] + dx * ct - dy * st, bp[1] + dx * st + dy * ct]
-                            };
-                            dl.add_circle(bp, s_px * 0.82, [1.00, 0.88, 0.42, 0.20])
-                                .filled(true)
-                                .num_segments(10)
-                                .build();
-                            let top = rot(0.0, -wy * 0.25);
-                            let bot = rot(0.0, wy * 0.45);
-                            let mid = rot(0.0, 0.0);
-                            // Upper left & right wings
-                            dl.add_triangle(top, rot(-wx, -wy * 0.90), rot(-wx * 0.75, wy * 0.12), [1.00, 0.97, 0.84, 0.92])
-                                .filled(true)
-                                .build();
-                            dl.add_triangle(top, rot(wx, -wy * 0.90), rot(wx * 0.75, wy * 0.12), [1.00, 0.97, 0.84, 0.92])
-                                .filled(true)
-                                .build();
-                            // Lower left & right hindwings
-                            dl.add_triangle(mid, rot(-wx * 0.62, wy * 0.10), rot(-wx * 0.42, wy * 0.78), [1.00, 0.91, 0.58, 0.74])
-                                .filled(true)
-                                .build();
-                            dl.add_triangle(mid, rot(wx * 0.62, wy * 0.10), rot(wx * 0.42, wy * 0.78), [1.00, 0.91, 0.58, 0.74])
-                                .filled(true)
-                                .build();
-                            dl.add_line(top, bot, [0.55, 0.40, 0.18, 0.75]).thickness(1.0).build();
-                        }
-                    }
+                    let by = p[1] + y_base + 0.055 * bob_phase.sin();
+                    let tangent = [
+                        -phase_ang.sin() * rad * speed,
+                        0.055 * 1.9 * bob_phase.cos(),
+                        phase_ang.cos() * rad * speed,
+                    ];
+                    let flap_rad = -0.30 + 0.98 * (t_sec * 10.5 + seed * 3.0 + (i as f32) * 2.1).sin().abs();
+                    draw_butterfly_3d(&dl, &m, fov, [w, h], [bx, by, bz], tangent, flap_rad);
                 }
                 for i in 0..6 {
                     let phase = (t_sec * 0.42 + i as f32 * 0.166 + seed).fract();
-                    let sway = (0.05 + 0.04 * (i % 2) as f32) * (phase * std::f32::consts::TAU + i as f32 * 1.3).sin();
-                    let my = p[1] + 0.20 + phase * 0.92;
-                    let mote = [p[0] + right_xz[0] * sway, my, p[2] + right_xz[2] * sway];
+                    let ang = phase * std::f32::consts::TAU + i as f32 * 1.3;
+                    let mr = 0.04 + 0.04 * (i % 2) as f32;
+                    let mote = [
+                        p[0] + ang.cos() * mr,
+                        p[1] + 0.20 + phase * 0.84,
+                        p[2] + ang.sin() * mr,
+                    ];
                     if let Some(mp) = project_unclipped(&m, fov, [w, h], mote) {
-                        let ma = 0.72 * (phase * std::f32::consts::PI).sin();
-                        let mr = 1.3 + 0.4 * ((i % 3) as f32);
-                        dl.add_circle(mp, mr, [1.00, 0.88, 0.34, ma]).filled(true).num_segments(8).build();
+                        let ma = 0.70 * (phase * std::f32::consts::PI).sin();
+                        let sr = 1.2 + 0.4 * ((i % 3) as f32);
+                        dl.add_circle(mp, sr, [1.00, 0.90, 0.42, ma]).filled(true).num_segments(8).build();
                     }
                 }
 
                 // Floating item name tag above the golden beam (depth-tested against world geometry).
                 if mk.dist_m <= 25.0 {
-                    let label_world = [p[0], p[1] + 1.18, p[2]];
+                    let label_world = [p[0], p[1] + 1.12, p[2]];
                     if let Some([lsx, lsy]) = project(&m, fov, [w, h], label_world) {
                         let label_z = (view_z(label_world) - 0.04).max(cam.near);
                         if crate::depth::push_depth_begin(label_z, cam.near, cam.far, 0.06) {
@@ -1331,10 +1583,7 @@ impl Overlay {
                         }
                         let tw = ui.calc_text_size(&mk.label)[0];
                         let pad = 5.0;
-                        let sx = lsx
-                            .clamp(tw * 0.5 + pad + 4.0, w - tw * 0.5 - pad - 4.0);
-                        let _ = anchor_sx;
-                        let _ = anchor_sy;
+                        let sx = lsx.clamp(tw * 0.5 + pad + 4.0, w - tw * 0.5 - pad - 4.0);
                         let ty = (lsy - lh).clamp(6.0, h - lh - 6.0);
                         dl.add_rect([sx - tw * 0.5 - pad, ty - 2.0], [sx + tw * 0.5 + pad, ty + lh + 2.0], [0.05, 0.04, 0.02, 0.76])
                             .filled(true)
@@ -1967,5 +2216,36 @@ mod tests {
         // Release, then Right stick down -> -5
         assert_eq!(nav.step(Some(PadState::default()), 380), 0);
         assert_eq!(nav.step(Some(PadState { ry: -22_000, ..Default::default() }), 390), -5);
+    }
+
+    #[test]
+    fn pouch_3d_mesh_culls_backfaces_and_inner_throat_faces_upward() {
+        let origin = [10.0, 2.0, -5.0];
+        let cam_pos = [10.0, 3.2, -3.0]; // front + above
+        let mut outer = Vec::new();
+        push_ring_band_quads(&mut outer, origin, 0.0, &POUCH_OUTER_RINGS, false, cam_pos, 1.0);
+        // Roughly half of 160 quads face the camera, never 0 and never all 160.
+        assert!(!outer.is_empty() && outer.len() < POUCH_SEGS * (POUCH_OUTER_RINGS.len() - 1));
+        for q in &outer {
+            let e_theta = sub3(q.p[1], q.p[0]);
+            let e_y = sub3(q.p[3], q.p[0]);
+            let n = norm3(cross3(e_y, e_theta));
+            let center = mul3(add3(add3(q.p[0], q.p[1]), add3(q.p[2], q.p[3])), 0.25);
+            let radial = [center[0] - origin[0], 0.0, center[2] - origin[2]];
+            assert!(dot3(n, radial) > 0.0, "outer pouch quad normal must point outward");
+        }
+
+        // Inner throat viewed from directly above should be visible around all 16 segments; viewed from below should cull.
+        let mut inner_above = Vec::new();
+        push_ring_band_quads(&mut inner_above, origin, 0.0, &POUCH_INNER_RINGS, true, [10.0, 4.0, -5.0], 1.0);
+        assert_eq!(inner_above.len(), POUCH_SEGS);
+        let mut inner_below = Vec::new();
+        push_ring_band_quads(&mut inner_below, origin, 0.0, &POUCH_INNER_RINGS, true, [10.0, 0.0, -5.0], 1.0);
+        assert!(inner_below.is_empty());
+
+        let (fwd, right, up) = butterfly_frame([1.2, 0.3, -0.8]);
+        assert!(dot3(fwd, right).abs() < 1e-5);
+        assert!(dot3(fwd, up).abs() < 1e-5);
+        assert!(dot3(right, up).abs() < 1e-5);
     }
 }

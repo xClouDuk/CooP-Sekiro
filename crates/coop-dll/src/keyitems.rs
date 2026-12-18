@@ -201,6 +201,7 @@ static FORCED_DROPS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug)]
 struct DropSeen {
+    handle: u32,
     entity: i32,
     lot: i32,
     deathblows: i8,
@@ -241,12 +242,12 @@ extern "C" fn drops_detour(chr: usize) {
     let gate_only = !seen.item_drop && seen.kill21 == 0 && seen.kill108 != -1;
     if ours && gate_only && let Some(mim) = read_ptr(module_base() + MAP_ITEM_MAN) {
         let drop: extern "C" fn(usize, u32, usize) = unsafe { std::mem::transmute(module_base() + ITEM_DROP_RVA) };
-        drop(mim, seen.entity as u32, param_ref);
+        drop(mim, seen.handle, param_ref);
         seen.forced = true;
         seen.item_drop = true;
         FORCED_DROPS.fetch_add(1, Ordering::Relaxed);
     }
-    if (seen.deathblows >= 2 || seen.forced)
+    if (seen.deathblows >= 2 || seen.forced || seen.lot > 0)
         && let Ok(mut q) = DROPS_SEEN.lock()
         && q.len() < MAX_CAPTURED
     {
@@ -268,7 +269,8 @@ fn inspect_drop(chr: usize) -> Option<(DropSeen, usize)> {
     let kill21 = read::<u8>(kill + 21)?;
     let kill108 = read::<i32>(kill + 108)?;
     let seen = DropSeen {
-        entity: read::<i32>(chr + 8)?,
+        handle: read::<u32>(chr + 8)?,
+        entity: game::Chr(chr).entity_id().unwrap_or(-1),
         lot: read::<i32>(row + NPC_ITEM_LOT_1)?,
         deathblows: read::<i8>(row + NPC_DEATHBLOWS)?,
         item_drop: bits & 0x11 == 0 && !(kill21 == 0 && kill108 != -1),
@@ -283,6 +285,14 @@ fn inspect_drop(chr: usize) -> Option<(DropSeen, usize)> {
 /// The goods an item lot surely gives (rows `lot`, `lot+1`.. while they exist, each row only
 /// when one slot holds all of its weight), with the per-player flag of each: (entry, flag).
 fn sure_goods_of_lot(lot: i32) -> Vec<([u32; 4], u32)> {
+    sure_goods_of_lot_inner(lot, true)
+}
+
+fn sure_goods_of_lot_quiet(lot: i32) -> Vec<([u32; 4], u32)> {
+    sure_goods_of_lot_inner(lot, false)
+}
+
+fn sure_goods_of_lot_inner(lot: i32, log_skips: bool) -> Vec<([u32; 4], u32)> {
     let mut out = Vec::new();
     let Some(file) = lots_file() else { return out };
     for id in lot.max(1)..lot.max(1).saturating_add(8) {
@@ -291,7 +301,8 @@ fn sure_goods_of_lot(lot: i32) -> Vec<([u32; 4], u32)> {
             Ok((item, num, flag)) => {
                 out.push(([GOODS | item, num, u32::MAX, 0], primary_flag(flag, r.get_item_flag_id())));
             }
-            Err(why) => log::line(&format!("reward: lot row {id}: {why}, skipped")),
+            Err(why) if log_skips => log::line(&format!("reward: lot row {id}: {why}, skipped")),
+            Err(_) => {}
         }
     }
     out
@@ -727,6 +738,52 @@ pub fn shareable(s: Share, one_time_lot: bool) -> bool {
     }
 }
 
+/// Pure filter for non-boss `BULK_ITEM_GRANT` lots (script/idol grants): skill books,
+/// Mikiri/ability unlocks, and Ninjutsu/diving goods are never sent or applied here.
+pub fn script_grant_entry_allowed(s: Share, one_time_lot: bool, is_skill_or_unlock: bool) -> bool {
+    !is_skill_or_unlock && shareable(s, one_time_lot)
+}
+
+/// Pure filter for client Idol-rest catchup of rewards from bosses already defeated by the host
+/// (`Encounter.reward_lot` 2000..=2100 only): includes boss key items, unique prosthetic unlocks,
+/// boss-granted Ninjutsu/abilities (Bloodsmoke, Puppeteer, Mibu Breathing, Bestowal), and boss
+/// Memories (`5200..=5220`), while excluding generic `Memory` tokens (`5100`, `5400`), consumables,
+/// Prayer Beads, Rot Essences, and co-op items.
+pub(crate) fn is_boss_key_catchup_item(full: u32, info: Option<GoodsInfo>, is_skill_or_unlock: bool) -> bool {
+    if full == u32::MAX || full >> 28 != CAT_GOODS {
+        return false;
+    }
+    let gid = full & 0x0FFF_FFFF;
+    if items::is_coop_goods(gid) || ROT_ESSENCES.contains(&gid) || matches!(gid, 5100 | 5400) {
+        return false;
+    }
+    if is_skill_or_unlock || (5200..=5220).contains(&gid) {
+        return true;
+    }
+    info.is_some_and(|g| g.goods_type != 0 && g.max_num <= 1)
+}
+
+/// Duplicate guard for client Idol-rest boss key-item catchup.
+pub(crate) fn boss_key_catchup_eligible(
+    lot_flag: u32,
+    lot_flag_on: bool,
+    owns_item: bool,
+    owns_matching_remnant: bool,
+    owns_boss_mem_or_rem: bool,
+    already_given_this_session: bool,
+) -> bool {
+    if lot_flag > 0 && lot_flag_on {
+        return false;
+    }
+    if owns_item || owns_matching_remnant {
+        return false;
+    }
+    if lot_flag == 0 && (owns_boss_mem_or_rem || already_given_this_session) {
+        return false;
+    }
+    true
+}
+
 /// An item of which one copy is enough: owned = nothing to give.
 pub fn unique(full: u32, goods: Option<GoodsInfo>) -> bool {
     full >> 28 != CAT_GOODS || goods.is_some_and(|g| g.max_num <= 1)
@@ -744,6 +801,19 @@ fn goods_info(id: u32) -> Option<GoodsInfo> {
 
 fn info_of(full: u32) -> Option<GoodsInfo> {
     (full >> 28 == CAT_GOODS).then(|| goods_info(full & 0x0FFF_FFFF)).flatten()
+}
+
+fn is_skill_or_unlock_item(full: u32) -> bool {
+    if full >> 28 != CAT_GOODS {
+        return false;
+    }
+    let Ok(repo) = (unsafe { SoloParamRepository::instance() }) else {
+        return false;
+    };
+    let Some(row) = (unsafe { goods_file(repo).and_then(|f| f.get_row_by_id::<EQUIP_PARAM_GOODS_ST>(full & 0x0FFF_FFFF)) }) else {
+        return false;
+    };
+    crate::world::is_skill_or_unlock_goods(row.goods_type(), row.action_unlock_param_id())
 }
 
 fn share_of(full: u32) -> Share {
@@ -775,6 +845,42 @@ fn owns(full: u32) -> Option<bool> {
     let egd = read_ptr(module_base() + GAME_DATA_MAN).and_then(|g| read_ptr(g + GDM_PLAYER_GAME_DATA))? + PGD_EQUIP_GAME_DATA;
     let find: extern "C" fn(usize, *const u32) -> i32 = unsafe { std::mem::transmute(module_base() + FIND_ITEM_RVA) };
     Some(find(egd, &full) >= 0)
+}
+
+/// Returns whether the local player owns `EquipParamGoods` row `goods_id` (or `None` if inventory is unreadable).
+pub(crate) fn owns_goods(goods_id: u32) -> Option<bool> {
+    owns(GOODS | goods_id)
+}
+
+/// Returns `(memory_goods_id, remnant_goods_id)` for a boss's primary `reward_lot`, if it awards a Memory (`5200..=5220`).
+pub(crate) fn boss_memory_and_remnant_ids(reward_lot: i32) -> Option<(u32, u32)> {
+    if reward_lot <= 0 {
+        return None;
+    }
+    static CACHE: std::sync::Mutex<Option<HashMap<i32, Option<(u32, u32)>>>> = std::sync::Mutex::new(None);
+    if let Ok(g) = CACHE.lock()
+        && let Some(map) = g.as_ref()
+        && let Some(&cached) = map.get(&reward_lot)
+    {
+        return cached;
+    }
+    if lots_file().is_none() {
+        return None;
+    }
+    let found = sure_goods_of_lot_quiet(reward_lot).into_iter().find_map(|(entry, _)| {
+        let gid = entry[0] & 0x0FFF_FFFF;
+        (5200..=5220).contains(&gid).then_some((gid, gid + 100))
+    });
+    if let Ok(mut g) = CACHE.lock() {
+        g.get_or_insert_with(HashMap::new).insert(reward_lot, found);
+    }
+    found
+}
+
+/// True when the local player owns either the boss's Memory or its corresponding Remnant.
+pub(crate) fn owns_boss_memory_or_remnant(reward_lot: i32) -> bool {
+    boss_memory_and_remnant_ids(reward_lot)
+        .is_some_and(|(mem, rem)| owns_goods(mem) == Some(true) || owns_goods(rem) == Some(true))
 }
 
 /// GrantItems with the normal pickup log / dialog (`silent = 0`), like AwardItemLot.
@@ -1043,7 +1149,12 @@ fn build_index() -> Option<KeyIndex> {
             log::line(&format!("key items: goods {id} first_get_event_flag_id {} (row +0x7C reads {raw:?})", row.first_get_event_flag_id()));
             offset_checked = true;
         }
-        if row.is_consume() || row.max_num() > 1 || items::is_coop_goods(id) || keys.len() >= MAX_KEYS {
+        if row.is_consume()
+            || row.max_num() > 1
+            || items::is_coop_goods(id)
+            || crate::world::is_skill_or_unlock_goods(row.goods_type(), row.action_unlock_param_id())
+            || keys.len() >= MAX_KEYS
+        {
             continue;
         }
         if items::goods_name(id).is_none() {
@@ -1163,6 +1274,14 @@ fn build_lot_index() -> Option<LotIndex> {
             crate::world::expand_shop_stock_flags(&rows).into_iter().collect()
         })
         .unwrap_or_default();
+    let skill_unlock_goods: HashSet<u32> = goods_file(repo)
+        .map(|g| {
+            unsafe { g.rows::<EQUIP_PARAM_GOODS_ST>() }
+                .filter(|(_, row)| crate::world::is_skill_or_unlock_goods(row.goods_type(), row.action_unlock_param_id()))
+                .map(|(id, _)| id)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut rows = HashMap::new();
     let (mut script, mut drops, mut treasure, mut shop, mut repeat, mut not_sure, mut coop) = (0, 0, 0, 0, 0, 0, 0);
     for (id, r) in unsafe { lots.rows::<ITEMLOT_PARAM_ST>() } {
@@ -1184,7 +1303,7 @@ fn build_lot_index() -> Option<LotIndex> {
         }
         match sure {
             Err(_) => not_sure += 1,
-            Ok((item, ..)) if items::is_coop_goods(item) => coop += 1,
+            Ok((item, ..)) if items::is_coop_goods(item) || skill_unlock_goods.contains(&item) => coop += 1,
             Ok((item, num, _)) => {
                 if kind == LotKind::EnemyDrop { drops += 1 } else { script += 1 }
                 rows.insert(id, (flag, [GOODS | item, num, u32::MAX, 0]));
@@ -1248,8 +1367,8 @@ pub struct KeyItems {
     index: Option<Option<KeyIndex>>,
     links: BTreeMap<PeerId, KeyLink>,
     repaired: HashSet<u32>,
-    // Boss / miniboss drops: ours (entity -> when, item lot dropped here), the friend's.
-    own_drops: HashMap<i32, (Instant, bool)>,
+    // Boss / miniboss drops: ours (`(entity, lot) -> (when, item lot dropped here)`), the friend's.
+    own_drops: HashMap<(i32, i32), (Instant, bool)>,
     pending_drops: Vec<(Instant, i32, i32, PeerId)>,
     drops_handled: HashSet<(i32, i32)>,
     // Reward reconcile (§33), per link (the per-link state is in `links`): our unacked
@@ -1264,6 +1383,10 @@ pub struct KeyItems {
     lots: Option<Option<std::sync::Arc<LotIndex>>>,
     rest_seen: Option<Instant>,
     reconciled: u32,
+    /// Client Idol-rest catchup of key items from bosses defeated by the host.
+    boss_key_rest_seen: Option<Instant>,
+    boss_key_catchup_due: bool,
+    host_boss_keys_given: HashSet<(u32, u32)>,
 }
 
 impl KeyItems {
@@ -1308,6 +1431,7 @@ impl KeyItems {
         self.doctor(net, peers, connected, in_world_for, now);
         self.boss_drops(net, connected, in_world_for, now);
         self.reconcile(net, connected, in_world_for, now);
+        self.boss_key_catchup(net, connected, in_world_for);
         if self.stats_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60)) {
             self.stats_at = Some(now);
             if self.sent + self.received + self.kept_here > 0 || AWARDS_SEEN.load(Ordering::Relaxed) > 0 {
@@ -1643,7 +1767,12 @@ impl KeyItems {
             let lot_flags: Vec<u32> =
                 c.flags.iter().copied().filter(|f| per.is_some_and(|s| s.contains(f))).take(MAX_FLAGS).collect();
             let one_time = !lot_flags.is_empty();
-            let kept: Vec<[u32; 4]> = c.entries.iter().copied().filter(|e| shareable(share_of(e[0]), one_time)).collect();
+            let kept: Vec<[u32; 4]> = c
+                .entries
+                .iter()
+                .copied()
+                .filter(|e| script_grant_entry_allowed(share_of(e[0]), one_time, is_skill_or_unlock_item(e[0])))
+                .collect();
             if kept.is_empty() {
                 self.kept_here += 1;
                 log::line(&format!(
@@ -1738,8 +1867,12 @@ impl KeyItems {
         let flags_on = one_time && g.flags.iter().all(|&f| game::event_flag(f) == Some(true));
         // Both worlds ran the same script (e.g. a miniboss death mirrored here): ours gave it.
         let ours = local_award_age(g.lot, REPLAYED_FOR_MS);
-        let unique_entries: Vec<[u32; 4]> =
-            g.entries.iter().copied().filter(|e| unique(e[0], info_of(e[0])) && shareable(share_of(e[0]), one_time)).collect();
+        let unique_entries: Vec<[u32; 4]> = g
+            .entries
+            .iter()
+            .copied()
+            .filter(|e| unique(e[0], info_of(e[0])) && script_grant_entry_allowed(share_of(e[0]), one_time, is_skill_or_unlock_item(e[0])))
+            .collect();
         let owned: Vec<bool> = if flags_on { unique_entries.iter().map(|e| owns(e[0]) == Some(true)).collect() } else { Vec::new() };
         let check = owned_check(one_time, flags_on, ours.is_some(), &owned);
         match check {
@@ -1761,7 +1894,7 @@ impl KeyItems {
         let mut skipped = Vec::new();
         for e in &g.entries {
             let info = info_of(e[0]);
-            if !shareable(share_of(e[0]), one_time) {
+            if !script_grant_entry_allowed(share_of(e[0]), one_time, is_skill_or_unlock_item(e[0])) {
                 skipped.push(format!("{} (not shared here)", describe(e)));
             } else if unique(e[0], info) && owns(e[0]) == Some(true) {
                 skipped.push(format!("{} (already owned)", describe(e)));
@@ -1805,28 +1938,32 @@ impl KeyItems {
     fn boss_drops(&mut self, net: &mut Option<&mut Net>, connected: bool, in_world_for: Duration, now: Instant) {
         let seen = DROPS_SEEN.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
         for d in seen {
-            log::line(&format!(
-                "reward: {} drop of {} (NpcParam item lot {}, deathblows {}): item lot {} (kill record +21 = {}, +108 = {})",
-                if d.ours { "our loot-step" } else { "the game's" },
-                d.entity,
-                d.lot,
-                d.deathblows,
-                if d.forced {
-                    "dropped by us at the corpse (the game skipped it: another killer)"
-                } else if d.item_drop {
-                    "dropped at the corpse"
-                } else {
-                    "NOT dropped"
-                },
-                d.kill21,
-                d.kill108
-            ));
-            if d.deathblows < 2 {
+            let has_flagged = d.lot > 0 && sure_goods_of_lot(d.lot).iter().any(|(_, f)| *f > 0);
+            let share = should_share_corpse_drop(d.deathblows, d.entity, d.lot, has_flagged);
+            if d.deathblows >= 2 || d.forced || share {
+                log::line(&format!(
+                    "reward: {} drop of {} (NpcParam item lot {}, deathblows {}): item lot {} (kill record +21 = {}, +108 = {})",
+                    if d.ours { "our loot-step" } else { "the game's" },
+                    d.entity,
+                    d.lot,
+                    d.deathblows,
+                    if d.forced {
+                        "dropped by us at the corpse (the game skipped it: another killer)"
+                    } else if d.item_drop {
+                        "dropped at the corpse"
+                    } else {
+                        "NOT dropped"
+                    },
+                    d.kill21,
+                    d.kill108
+                ));
+            }
+            if !share {
                 continue;
             }
             let player_alive = game::player().and_then(|p| p.hp()).is_some_and(|h| h > 0);
             if d.item_drop && player_alive {
-                self.own_drops.insert(d.entity, (now, true));
+                self.own_drops.insert((d.entity, d.lot), (now, true));
             }
             if d.item_drop
                 && d.lot > 0
@@ -1865,7 +2002,7 @@ impl KeyItems {
             if !self.drops_handled.insert((entity, lot)) {
                 continue;
             }
-            if self.own_drops.get(&entity).is_some_and(|(_, item)| *item) {
+            if self.own_drops.get(&(entity, lot)).is_some_and(|(_, item)| *item) {
                 log::line(&format!("reward: the friend's drop of {entity} (lot {lot}): our own drop lies at the corpse here (pick it up)"));
                 continue;
             }
@@ -1998,6 +2135,90 @@ fn check_keys(index: &KeyIndex, repaired: &mut HashSet<u32>, theirs: &[u32], fri
         if !text.is_empty() {
             bossrules::notice(text.join(" / "), 10);
         }
+    }
+}
+
+impl KeyItems {
+    /// On client Idol rest: checks every boss encounter already defeated in the host's world,
+    /// marks it for host-favored progression in `ownworld`, and awards any missing boss key items
+    /// (Memory, Ninjutsu/ability unlock, or key item such as Slender Finger / Sakura Droplet).
+    fn boss_key_catchup(&mut self, net: &mut Option<&mut Net>, connected: bool, in_world_for: Duration) {
+        let is_client = connected && net.as_deref().is_some_and(|n| !n.is_host());
+        let rest = crate::restsync::last_rest();
+        if !is_client || !ENABLED.load(Ordering::Relaxed) || game::remnant() {
+            self.boss_key_rest_seen = rest;
+            self.boss_key_catchup_due = false;
+            return;
+        }
+        if rest != self.boss_key_rest_seen {
+            self.boss_key_rest_seen = rest;
+            if rest.is_some() {
+                self.boss_key_catchup_due = true;
+            }
+        }
+        if !self.boss_key_catchup_due || in_world_for < Duration::from_secs(3) || game::safe_for_reward(in_world_for).is_err() {
+            return;
+        }
+        self.boss_key_catchup_due = false;
+
+        let mut to_give: Vec<([u32; 4], u32, u32, u32, &'static str)> = Vec::new();
+        for enc in crate::bosses::ENCOUNTERS {
+            if enc.scripted_loss || enc.reward_lot <= 0 {
+                continue;
+            }
+            if game::event_flag(enc.defeat_flag) != Some(true) {
+                continue;
+            }
+            crate::ownworld::note_host_boss_adopted(enc.defeat_flag);
+            let owns_boss_mem_or_rem = owns_boss_memory_or_remnant(enc.reward_lot);
+            for (mut entry, lot_flag) in sure_goods_of_lot_quiet(enc.reward_lot) {
+                let full = entry[0];
+                let gid = full & 0x0FFF_FFFF;
+                if !is_boss_key_catchup_item(full, info_of(full), is_skill_or_unlock_item(full)) {
+                    continue;
+                }
+                let lot_flag_on = lot_flag > 0 && game::event_flag(lot_flag) == Some(true);
+                let Some(owns_item) = owns(full) else { continue };
+                let owns_matching_remnant = (5200..=5220).contains(&gid) && owns(GOODS | (gid + 100)) == Some(true);
+                if (owns_item || owns_matching_remnant) && lot_flag > 0 && !lot_flag_on {
+                    let _ = set_flag_on(lot_flag);
+                }
+                let already = self.host_boss_keys_given.contains(&(enc.defeat_flag, gid));
+                if !boss_key_catchup_eligible(lot_flag, lot_flag_on, owns_item, owns_matching_remnant, owns_boss_mem_or_rem, already) {
+                    continue;
+                }
+                entry[3] = POPUP_DIALOG;
+                to_give.push((entry, lot_flag, enc.defeat_flag, gid, enc.name));
+            }
+        }
+        if to_give.is_empty() {
+            return;
+        }
+        for chunk in to_give.chunks(MAX_ENTRIES) {
+            let entries: Vec<[u32; 4]> = chunk.iter().map(|x| x.0).collect();
+            if !grant_now(&entries) {
+                log::line("key items: host boss catchup failed (item manager unreadable)");
+                self.boss_key_catchup_due = true;
+                return;
+            }
+            for &(entry, lot_flag, defeat_flag, gid, boss_name) in chunk {
+                if lot_flag > 0 {
+                    let _ = set_flag_on(lot_flag);
+                }
+                self.host_boss_keys_given.insert((defeat_flag, gid));
+                log::line(&format!(
+                    "key items: host-defeated {boss_name} catchup awarded {} (lot_flag={lot_flag})",
+                    describe(&entry)
+                ));
+            }
+        }
+        let names: Vec<String> = to_give
+            .iter()
+            .take(3)
+            .map(|(_, _, _, gid, _)| items::goods_name(*gid).unwrap_or_else(|| format!("goods {gid}")))
+            .collect();
+        let extra = if to_give.len() > 3 { format!(" (+{} more)", to_give.len() - 3) } else { String::new() };
+        bossrules::notice(format!("Received host boss key items: {}{extra}", names.join(", ")), 10);
     }
 }
 
@@ -2264,9 +2485,62 @@ mod tests {
     #[test]
     fn loading_clears_own_drops_so_boss_drop_awards_after_spectator_reload() {
         let mut k = KeyItems::default();
-        k.own_drops.insert(1100301, (Instant::now(), true));
-        assert!(k.own_drops.contains_key(&1100301));
+        k.own_drops.insert((1100301, 4000), (Instant::now(), true));
+        assert!(k.own_drops.contains_key(&(1100301, 4000)));
         k.on_loading();
-        assert!(!k.own_drops.contains_key(&1100301));
+        assert!(!k.own_drops.contains_key(&(1100301, 4000)));
     }
+
+    #[test]
+    fn skill_and_unlock_goods_stay_shared_on_boss_kill_but_excluded_from_reconcile() {
+        assert_eq!(classify(GOODS | 3500, Some(KEY), false), Share::Always);
+        assert!(crate::world::is_skill_or_unlock_goods(1, 5000));
+        assert!(crate::world::is_skill_or_unlock_goods(10, -1));
+        assert!(!crate::world::is_skill_or_unlock_goods(KEY.goods_type, -1));
+
+        assert!(!script_grant_entry_allowed(Share::Always, true, true));
+        assert!(!script_grant_entry_allowed(Share::OneTime, true, true));
+        assert!(script_grant_entry_allowed(Share::Always, true, false));
+        assert!(script_grant_entry_allowed(Share::OneTime, true, false));
+        assert!(!script_grant_entry_allowed(Share::OneTime, false, false));
+    }
+
+    #[test]
+    fn corpse_drop_sharing_covers_single_life_minibosses_and_flagged_lots() {
+        assert!(should_share_corpse_drop(2, 1000300, 4000, false));
+        assert!(should_share_corpse_drop(1, 1110440, 4010, false));
+        assert!(should_share_corpse_drop(1, 1500999, 4020, true));
+        assert!(!should_share_corpse_drop(1, 1100100, 100, false));
+        assert!(!should_share_corpse_drop(2, 1000300, 0, true));
+    }
+
+    #[test]
+    fn boss_key_catchup_filters_and_prevents_duplicates() {
+        let mem = GoodsInfo { consume: true, max_num: 99, goods_type: 1 };
+        let key_consume = GoodsInfo { consume: true, max_num: 1, goods_type: 2 };
+        let generic_tok = GoodsInfo { consume: true, max_num: 99, goods_type: 7 };
+        assert!(is_boss_key_catchup_item(GOODS | 5204, Some(mem), false));
+        assert!(is_boss_key_catchup_item(GOODS | 9790, Some(key_consume), false));
+        assert!(is_boss_key_catchup_item(GOODS | 3500, Some(KEY), true));
+        assert!(!is_boss_key_catchup_item(GOODS | 5400, Some(generic_tok), false));
+        assert!(!is_boss_key_catchup_item(GOODS | 5100, Some(generic_tok), false));
+        assert!(!is_boss_key_catchup_item(GOODS | 100, Some(PELLET), false));
+        assert!(!is_boss_key_catchup_item(GOODS | 4000, Some(BEADS), false));
+        assert!(!is_boss_key_catchup_item(GOODS | 9500, Some(KEY), false));
+
+        // Eligible only when missing and not already flagged or consumed earlier.
+        assert!(boss_key_catchup_eligible(50_002_010, false, false, false, false, false));
+        assert!(!boss_key_catchup_eligible(50_002_010, true, false, false, false, false));
+        assert!(!boss_key_catchup_eligible(50_002_010, false, true, false, false, false));
+        assert!(!boss_key_catchup_eligible(50_002_010, false, false, true, false, false));
+        // Lot flag == 0 prevents duplicate consumed key items (e.g. Sakura Droplet) if boss Memory/Remnant owned.
+        assert!(!boss_key_catchup_eligible(0, false, false, false, true, false));
+        assert!(!boss_key_catchup_eligible(0, false, false, false, false, true));
+        assert!(boss_key_catchup_eligible(0, false, false, false, false, false));
+    }
+}
+
+/// Pure predicate: true when a corpse drop (`NpcParam::item_lot_id_1`) should be shared via `BULK_BOSS_DROP`.
+pub(crate) fn should_share_corpse_drop(deathblows: i8, entity: i32, lot: i32, has_flagged_sure_good: bool) -> bool {
+    lot > 0 && (deathblows >= 2 || crate::bosses::is_boss_or_miniboss_entity(entity) || has_flagged_sure_good)
 }

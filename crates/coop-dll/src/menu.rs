@@ -15,19 +15,20 @@ pub enum Role {
 }
 
 /// The settings the panel edits (ini keys `enemy_health_scaling`, `enemy_posture_scaling`,
-/// `boss_health_scaling`, `boss_posture_scaling`, `death_debuffs`).
+/// `boss_health_scaling`, `boss_posture_scaling`, `boss_aggro_type`, `death_debuffs`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Values {
     pub enemy_hp: u16,
     pub enemy_posture: u16,
     pub boss_hp: u16,
     pub boss_posture: u16,
+    pub boss_aggro: u8,
     pub death_debuffs: bool,
 }
 
 impl Default for Values {
     fn default() -> Self {
-        Self { enemy_hp: 60, enemy_posture: 60, boss_hp: 50, boss_posture: 50, death_debuffs: true }
+        Self { enemy_hp: 60, enemy_posture: 60, boss_hp: 50, boss_posture: 50, boss_aggro: 0, death_debuffs: true }
     }
 }
 
@@ -100,6 +101,7 @@ pub fn ini_updates(v: Values) -> Vec<(&'static str, String)> {
         ("enemy_posture_scaling", v.enemy_posture.to_string()),
         ("boss_health_scaling", v.boss_hp.to_string()),
         ("boss_posture_scaling", v.boss_posture.to_string()),
+        ("boss_aggro_type", crate::tuning::boss_aggro_name(v.boss_aggro).to_owned()),
         ("death_debuffs", (v.death_debuffs as u8).to_string()),
     ]
 }
@@ -175,8 +177,8 @@ const PAD_LB: u16 = 0x0100;
 const PAD_RB: u16 = 0x0200;
 const PAD_R3: u16 = 0x0080;
 
-/// Rows of the panel: enemy HP, enemy posture, boss HP, boss posture, death debuff, Apply.
-pub const NAV_ROWS: usize = 6;
+/// Rows of the panel: enemy HP, enemy posture, boss HP, boss posture, boss aggro, death debuff, Apply.
+pub const NAV_ROWS: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NavAction {
@@ -260,11 +262,17 @@ pub fn apply_nav(selected: usize, d: Values, a: NavAction) -> (usize, Values, bo
                 1 => d.enemy_posture = f(d.enemy_posture),
                 2 => d.boss_hp = f(d.boss_hp),
                 3 => d.boss_posture = f(d.boss_posture),
+                4 => {
+                    let step = if n >= 0 { 1 } else { -1 };
+                    d.boss_aggro = (d.boss_aggro as i32 + step).rem_euclid(4) as u8;
+                }
                 _ => {}
             }
         }
         NavAction::Toggle => {
             if sel == 4 {
+                d.boss_aggro = (d.boss_aggro + 1) % 4;
+            } else if sel == 5 {
                 d.death_debuffs = !d.death_debuffs;
             }
         }
@@ -357,14 +365,16 @@ mod tests {
 
     #[test]
     fn apply_nav_rows() {
-        let d = Values { enemy_hp: 998, enemy_posture: 3, boss_hp: 50, boss_posture: 50, death_debuffs: true };
-        assert_eq!(apply_nav(0, d, NavAction::Move(-1)).0, 5);
-        assert_eq!(apply_nav(5, d, NavAction::Move(1)).0, 0);
+        let d = Values { enemy_hp: 998, enemy_posture: 3, boss_hp: 50, boss_posture: 50, boss_aggro: 0, death_debuffs: true };
+        assert_eq!(apply_nav(0, d, NavAction::Move(-1)).0, 6);
+        assert_eq!(apply_nav(6, d, NavAction::Move(1)).0, 0);
         assert_eq!(apply_nav(0, d, NavAction::Adjust(25)).1.enemy_hp, 1000);
         assert_eq!(apply_nav(1, d, NavAction::Adjust(-5)).1.enemy_posture, 0);
         assert_eq!(apply_nav(2, d, NavAction::Adjust(5)).1.boss_hp, 55);
-        assert_eq!(apply_nav(4, d, NavAction::Adjust(5)).1, d);
-        assert!(!apply_nav(4, d, NavAction::Toggle).1.death_debuffs);
+        assert_eq!(apply_nav(4, d, NavAction::Toggle).1.boss_aggro, 1);
+        assert_eq!(apply_nav(4, d, NavAction::Adjust(-5)).1.boss_aggro, 3);
+        assert_eq!(apply_nav(5, d, NavAction::Adjust(5)).1, d);
+        assert!(!apply_nav(5, d, NavAction::Toggle).1.death_debuffs);
         assert_eq!(apply_nav(3, d, NavAction::Toggle).1, d);
         assert!(apply_nav(1, d, NavAction::Apply).2);
     }
@@ -388,7 +398,7 @@ mod tests {
 
     #[test]
     fn edit_is_taken_once_and_publish_round_trips() {
-        let v = Values { enemy_hp: 1, enemy_posture: 2, boss_hp: 3, boss_posture: 4, death_debuffs: false };
+        let v = Values { enemy_hp: 1, enemy_posture: 2, boss_hp: 3, boss_posture: 4, boss_aggro: 2, death_debuffs: false };
         assert_eq!(take_edit(), None);
         post_edit(v);
         assert_eq!(take_edit(), Some(v));
@@ -399,11 +409,12 @@ mod tests {
 
     #[test]
     fn ini_updates_use_the_scaling_keys() {
-        let v = Values { enemy_hp: 10, enemy_posture: 20, boss_hp: 30, boss_posture: 40, death_debuffs: true };
+        let v = Values { enemy_hp: 10, enemy_posture: 20, boss_hp: 30, boss_posture: 40, boss_aggro: 1, death_debuffs: true };
         let u = ini_updates(v);
         assert_eq!(u[0], ("enemy_health_scaling", "10".to_string()));
         assert_eq!(u[3], ("boss_posture_scaling", "40".to_string()));
-        assert_eq!(u[4], ("death_debuffs", "1".to_string()));
+        assert_eq!(u[4], ("boss_aggro_type", "dps".to_string()));
+        assert_eq!(u[5], ("death_debuffs", "1".to_string()));
     }
 
     fn inp() -> LatchIn {

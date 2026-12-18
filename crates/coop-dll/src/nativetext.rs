@@ -21,6 +21,8 @@ const ID_NET_LABEL: u32 = 110700;
 const ID_NET_HELP: u32 = 110605;
 const ID_ROW_LABEL: u32 = 110710;
 const ID_ROW_HELP: u32 = 110701;
+const ROLE_NAME_ID_MIN: u32 = 331100;
+const ROLE_NAME_ID_MAX: u32 = 331150;
 
 struct Cache {
     ptrs: Vec<usize>, // id - OUR_ID_BASE -> pointer
@@ -120,9 +122,12 @@ fn take_override(label: bool) -> Option<usize> {
 }
 
 /// Called by `quitblock::msg_detour` with the original result `orig`. `Some(p)` = return `p` instead.
-pub fn lookup(bank: u32, id: u32, _orig: usize) -> Option<usize> {
+pub fn lookup(bank: u32, id: u32, orig: usize) -> Option<usize> {
     if let Some(p) = our_ptr(id) {
         return Some(p);
+    }
+    if orig == 0 && is_label_bank(bank) && (ROLE_NAME_ID_MIN..=ROLE_NAME_ID_MAX).contains(&id) {
+        return Some(leak_utf16_cached(""));
     }
     if !tuning::NATIVE_MOD_MENU.load(Ordering::Relaxed) {
         return None;
@@ -224,6 +229,18 @@ mod tests {
         assert_eq!(lookup(200, 110710, 0), None);
         assert_eq!(lookup(201, 110701, 0), None);
         tuning::NATIVE_MOD_MENU.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn missing_role_name_ids_resolve_to_empty_even_when_menu_off() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tuning::NATIVE_MOD_MENU.store(false, Ordering::Relaxed);
+        let p = lookup(200, 331101, 0).expect("331101 missing label should be blanked");
+        assert_eq!(unsafe { read(p) }, "");
+        assert!(lookup(232, 331101, 0).is_some());
+        assert!(lookup(272, 331102, 0).is_some());
+        assert_eq!(lookup(200, 331101, 0x1234), None, "existing FMG string must not be overridden");
+        assert_eq!(lookup(201, 331101, 0), None, "non-label bank untouched");
     }
 
     #[test]

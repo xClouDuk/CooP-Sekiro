@@ -284,7 +284,24 @@ pub fn lives_write_ok(cur: i32, to: i32) -> bool {
 /// Lady Butterfly P1 1000800, Emma 1110900, Way of Tomoe 1110801, Sword Saint's Genichiro
 /// 1120830, Folding Screen Monkeys 2000801..2000804).
 pub fn boss_tracked(entity: Option<i32>, gauge: Option<i32>) -> bool {
-    entity.is_some_and(|e| e > 0 && (gauge == Some(e) || crate::bosses::encounter_of(e).is_some()))
+    entity.is_some_and(|e| e > 0 && (gauge == Some(e) || crate::bosses::is_boss_or_miniboss_entity(e)))
+}
+
+/// Drops a non-ForceDead boss/phase entity to `0 HP` so EMEVD `HP <= 0` transitions always fire.
+/// Clears the `NoDeath` bit (`data+0x228 & 0x04`) and falls back to writing `DATA_HP` directly
+/// if a `NoDeath` SpEffect still clamped `posture::set_hp(chr, 0)` at `1 HP` (e.g. Divine
+/// Dragon `2500800`, kneeling Sword Saint `1120860`, Lady Butterfly `1000810`, Genichiro `1110801`).
+fn kill_boss_for_emevd(chr: Chr, data: usize) -> bool {
+    if let Some(flags) = game::read::<u8>(data + 0x228)
+        && (flags & 0x05) != 0
+    {
+        let _ = game::write(data + 0x228, flags & !0x05);
+    }
+    let mut ok = posture::set_hp(chr, 0);
+    if chr.hp().is_some_and(|h| h > 0) {
+        ok = game::write(data + DATA_HP, 0i32) || ok;
+    }
+    ok
 }
 
 /// The one writer of `data+0x25C` (also persist.rs): refuses and logs a raise.
@@ -509,6 +526,11 @@ pub fn tick(enemies: &Enemies, _peers: &PeerSet) {
     let gauge = game::boss_state().map(|b| b.entity);
     for chr in nsession::enemy_chrs() {
         let Some(n) = netai::net_id(chr) else { continue };
+        if chr.character_id() == Some(crate::enemies::SERPENT_CHAR_ID)
+            || chr.entity_id().is_some_and(crate::bosses::dormant_phase_now)
+        {
+            continue;
+        }
         let Some((data, mut hp, max_hp, max_posture, mut lives)) = read_data(chr) else { continue };
         let prev = st.local.get(&n).copied().filter(|p| p.chr == chr.0);
         let lives0 = prev.map_or_else(|| lives0_of(chr), |p| p.lives0);
@@ -532,10 +554,29 @@ pub fn tick(enemies: &Enemies, _peers: &PeerSet) {
                 if on { "a puppet: kept alive here" } else { "chr type is not 2, the game keeps its team: not a puppet" }
             ));
         }
+        let entity = chr.entity_id().unwrap_or(-1);
+        let enc_defeated = crate::bosses::encounter_of(entity).is_some_and(|e| game::event_flag(e.defeat_flag) == Some(true));
+        let fake_death_pending = suppress_fake_death_kill(entity, enc_defeated);
+        let fake_death_revived = should_clear_fake_death_revive(
+            crate::bosses::has_fake_death(entity),
+            enc_defeated,
+            prev.is_some_and(|p| p.dead),
+            hp,
+        );
+        if fake_death_revived {
+            st.remote.remove(&n);
+            st.sent.remove(&n);
+            st.log(format!(
+                "livesync: fake-death boss {entity} netId {n:#x} revived for phase 2 (HP {hp}/{max_hp}): cleared stale dead state"
+            ));
+        }
         // A dead copy here stays a corpse (HP from the owner's type 5 for its living copy).
-        if let Some(p) = prev
+        if !fake_death_revived
+            && !fake_death_pending
+            && let Some(p) = prev
             && !puppet
-            && corpse_raised(p.dead, hp, lives, p.lives_at_death, lives0)
+            && (corpse_raised(p.dead, hp, lives, p.lives_at_death, lives0)
+                || (boss_tracked(chr.entity_id(), gauge) && p.dead && hp > 0 && lives0 <= 0 && lives <= 0))
         {
             if game::write(data + DATA_HP, 0i32) {
                 st.stats.corpses += 1;
@@ -548,14 +589,21 @@ pub fn tick(enemies: &Enemies, _peers: &PeerSet) {
         let tracked = multi || boss_tracked(chr.entity_id(), gauge);
         // A lives drop with a life left is a get-up, never a death: look at it BEFORE the
         // dead test (the same scan can read HP 0).
-        let drop = multi && lives_drop(prev.map(|p| (p.lives, p.dead)), lives_read);
+        let was_dead = !fake_death_revived && prev.is_some_and(|p| p.dead);
+        let drop = multi && lives_drop(prev.map(|p| (p.lives, was_dead)), lives_read);
         let in_window = st.hold.get(&n).is_some_and(|t| now.duration_since(*t) < GETUP_HOLD);
-        let up = multi && getting_up(prev.is_some_and(|p| p.dead), lives_read, hp, drop, in_window);
+        let up = multi && getting_up(was_dead, lives_read, hp, drop, in_window);
         let mut dead = hp <= 0 && !up && !puppet;
         if dead && let Some((t0, _)) = st.boss_wait.remove(&n) {
             log::line(&format!("livesync: boss netId {n:#x}: died by itself after {} ms (no ForceDead)", now.duration_since(t0).as_millis()));
         }
         // One clear line per boss kill (owner 2026-10-25: the log must show one boss once).
+        if (tracked || chr.character_id() == Some(crate::enemies::SERPENT_CHAR_ID))
+            && dead
+            && prev.is_some_and(|p| !p.dead)
+        {
+            crate::bossrules::note_combat_kill_reward_window(entity);
+        }
         if tracked && dead && prev.is_some_and(|p| !p.dead) {
             log::line(&format!(
                 "boss: DEFEATED entity {} netId {n:#x} (lives {lives_read}/{lives0}, max HP {max_hp}, seen here: {})",
@@ -634,6 +682,15 @@ pub fn tick(enemies: &Enemies, _peers: &PeerSet) {
                         lives = to;
                     }
                 }
+                Plan::Kill { .. } if fake_death_pending => {
+                    st.stats.held += 1;
+                    if st.held_logged.get(&n).is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(5)) {
+                        st.held_logged.insert(n, now);
+                        st.log(format!(
+                            "livesync: fake-death boss {entity} netId {n:#x}: suppressing Plan::Kill during Phase 1 -> Phase 2 transition"
+                        ));
+                    }
+                }
                 Plan::Kill { .. } if tracked && !multi && {
                     // v8.29a: the friend's deathblow on our boss still plays here: ForceDead
                     // would cut the death animation. Wait (capped); the plan is re-run each scan.
@@ -666,7 +723,12 @@ pub fn tick(enemies: &Enemies, _peers: &PeerSet) {
                     // while we were disengaged "an old death": 28 of 29 kills unpaid.
                     let loot = entity > 0 && !crate::persist::rewarded(entity);
                     set_lives(data, lives, 0, "Plan::Kill");
-                    let ok = if entity > 0 { enemies.force_dead_one(entity, loot) } else { posture::set_hp(chr, 0) };
+                    if tracked || chr.character_id() == Some(crate::enemies::SERPENT_CHAR_ID) {
+                        crate::bossrules::note_combat_kill_reward_window(entity);
+                    }
+                    let enc_defeated = crate::bosses::encounter_of(entity).is_some_and(|e| game::event_flag(e.defeat_flag) == Some(true));
+                    let force_dead = use_force_dead_for_kill(entity, enc_defeated);
+                    let ok = if force_dead { enemies.force_dead_one(entity, loot) } else { kill_boss_for_emevd(chr, data) };
                     st.stats.killed += 1;
                     if loot {
                         st.stats.killed_loot += 1;
@@ -675,7 +737,13 @@ pub fn tick(enemies: &Enemies, _peers: &PeerSet) {
                         "livesync: enemy {entity} netId {n:#x} died on another player's side{}{}: killed here too ({}, {}, ok = {ok})",
                         if fresh_there { " (during this engagement)" } else { " (earlier)" },
                         if tracked && !multi { " (single-life boss)" } else { "" },
-                        if entity > 0 { "ForceDead, no game reward" } else { "no entity id: HP setter 0" },
+                        if force_dead {
+                            "ForceDead, no game reward"
+                        } else if entity > 0 {
+                            "table boss phase/fake-death: HP setter 0 so EMEVD runs"
+                        } else {
+                            "no entity id: HP setter 0"
+                        },
                         if loot { "our own loot once (not paid here yet)" } else { "already paid here: no loot" }
                     ));
                     lives = 0;
@@ -748,10 +816,11 @@ pub fn tick(enemies: &Enemies, _peers: &PeerSet) {
             _ => lives,
         };
         st.local.insert(n, Local { chr: chr.0, lives0, lives, dead, fresh, lives_at_death });
-        let out_entry = entry(n, lives0, lives, dead, fresh)
+        let dead_for_tx = dead && allow_dead_broadcast(entity, enc_defeated);
+        let out_entry = entry(n, lives0, lives, dead_for_tx, fresh && dead_for_tx)
             .or_else(|| (!dead && tracked && max_hp > 0 && hp < max_hp && owned_here).then_some((n, lives.clamp(-128, 127) as i8, 0)));
         if let Some(mut e) = out_entry {
-            if !dead && owned_here {
+            if !dead_for_tx && owned_here {
                 e.2 |= encode_hp_share(hp, max_hp);
             }
             if resend || st.sent.get(&n) != Some(&e) {
@@ -1042,4 +1111,86 @@ mod own_getup_tests {
         let dead = merge(Some(alive), 0, LIFE_DEAD | LIFE_FRESH);
         assert_eq!(dead, Remote { lives: 0, flags: LIFE_DEAD | LIFE_FRESH });
     }
+
+    #[test]
+    fn intermediate_boss_phase_skips_force_dead() {
+        assert!(!use_force_dead_for_kill(1000800, false));
+        assert!(!use_force_dead_for_kill(1000800, true));
+        assert!(!use_force_dead_for_kill(1110800, false));
+        assert!(!use_force_dead_for_kill(-1, true));
+        // Table bosses with fake-death or final entities wait for defeat_flag before ForceDead.
+        assert!(!use_force_dead_for_kill(1700800, false));
+        assert!(use_force_dead_for_kill(1700800, true));
+        assert!(!use_force_dead_for_kill(1000810, false));
+        assert!(use_force_dead_for_kill(1000810, true));
+        assert!(use_force_dead_for_kill(1100800, true));
+        // Normal enemies & open-world minibosses (not in ENCOUNTERS) still use ForceDead.
+        assert!(use_force_dead_for_kill(1000300, false));
+    }
+
+    #[test]
+    fn guardian_ape_fake_death_revive_clears_stale_dead_state() {
+        assert!(should_clear_fake_death_revive(true, false, true, 1000));
+        assert!(!should_clear_fake_death_revive(true, true, true, 1000));
+        assert!(!should_clear_fake_death_revive(true, false, false, 1000));
+        assert!(!should_clear_fake_death_revive(true, false, true, 0));
+        assert!(!should_clear_fake_death_revive(false, false, true, 1000));
+    }
+
+    #[test]
+    fn fake_death_suppresses_kill_and_dead_broadcast_until_defeat_flag() {
+        assert!(suppress_fake_death_kill(1700800, false));
+        assert!(!suppress_fake_death_kill(1700800, true));
+        assert!(!suppress_fake_death_kill(1110800, false));
+
+        assert!(!allow_dead_broadcast(1700800, false));
+        assert!(allow_dead_broadcast(1700800, true));
+        assert!(allow_dead_broadcast(1110800, false));
+    }
+
+    #[test]
+    fn boss_tracked_covers_known_single_life_minibosses() {
+        for id in [1110440, 2500570, 2000400, 2500406, 1110660, 2500550, 2500551] {
+            assert!(boss_tracked(Some(id), None), "single-life miniboss {id} tracked without gauge");
+        }
+        assert!(!boss_tracked(Some(1100100), None));
+        assert!(boss_tracked(Some(1100100), Some(1100100)));
+    }
+}
+
+/// True when `Plan::Kill` must be suppressed because a fake-death boss (`1700800`) is
+/// still transitioning between Phase 1 and Phase 2 (`defeat_flag` not set yet).
+pub(crate) fn suppress_fake_death_kill(entity: i32, enc_defeated: bool) -> bool {
+    crate::bosses::has_fake_death(entity) && !enc_defeated
+}
+
+/// True when broadcasting `LIFE_DEAD` for `entity` is safe (false during fake-death Phase 1
+/// transition until `defeat_flag` is set).
+pub(crate) fn allow_dead_broadcast(entity: i32, enc_defeated: bool) -> bool {
+    !suppress_fake_death_kill(entity, enc_defeated)
+}
+
+/// True when `Plan::Kill` should call `ForceDead` (`0x751F20`). Table bosses never call
+/// `ForceDead` on intermediate phases, and final table entities wait until `defeat_flag` is set
+/// (protecting Guardian Ape's fake death `1700800` and custom EMEVD transitions).
+pub(crate) fn use_force_dead_for_kill(entity: i32, encounter_defeated: bool) -> bool {
+    if entity <= 0 {
+        return false;
+    }
+    if crate::bosses::encounter_of(entity).is_some() {
+        !crate::bosses::is_intermediate_phase(entity) && encounter_defeated
+    } else {
+        true
+    }
+}
+
+/// Pure predicate: clears stale dead/remote state when a fake-death boss (`1700800`) stands up
+/// for Phase 2 before its `defeat_flag` (`9304`) is set.
+pub(crate) fn should_clear_fake_death_revive(
+    has_fake_death: bool,
+    defeat_flag_on: bool,
+    was_dead: bool,
+    hp: i32,
+) -> bool {
+    has_fake_death && !defeat_flag_on && was_dead && hp > 0
 }

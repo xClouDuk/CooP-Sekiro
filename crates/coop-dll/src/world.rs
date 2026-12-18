@@ -63,6 +63,10 @@ pub const EV_OBJACT: u8 = 45;
 /// Full party wipe (`a = 0`) or boss-fight wipe (`a = boss entity`): clear persisted boss HP
 /// and guard against pre-wipe state until everyone finishes reloading.
 pub const EV_WIPE: u8 = 46;
+/// Boss gauge name id sync: `a = boss_entity`, `b = name_id`.
+pub const EV_BOSS_GAUGE: u8 = 47;
+/// NetAI player target slot sync: `a = enemy netId`, `b = slot (0..6, 0xFF = none)`.
+pub const EV_ENEMY_TARGET: u8 = 48;
 /// Bulk from the killer of a boss: the item lots the fight gave it (bossrules.rs).
 pub const BULK_BOSS_REWARD: u8 = 6;
 /// Bulk transfer kind of the host's flag dump.
@@ -261,11 +265,20 @@ pub fn should_sync(id: u32) -> bool {
     // 2026-10-24: ids 20..=30 are the ending / New Game+ requests (InGameStep 0x140A71190:
     // 20-23 start the ending, 30 requests the next lap). Never shared: the companion must
     // not get the ending or NG+ (ngblock.rs).
-    if id == 0 || (9500..=9599).contains(&id) || (20..=30).contains(&id) || per_player_state(id) || is_item_flag(id) {
+    if id == 0
+        || (9500..=9599).contains(&id)
+        || (20..=30).contains(&id)
+        || per_player_state(id)
+        || is_item_flag(id)
+        || crate::bosses::is_local_phase_flag(id)
+    {
         return false;
     }
     // Story phase (group 0, k = 8): shared, host authoritative.
     if STORY_PHASE.contains(&id) {
+        return true;
+    }
+    if crate::idols::is_grayout_flag(id) {
         return true;
     }
     let top = id / 10_000_000 % 10;
@@ -560,6 +573,12 @@ pub struct World {
     diff_due: Option<(Instant, &'static str)>,
     rest_seen: Option<Instant>,
     last_host_idol_sent: Option<i32>,
+    /// Boss HUD gauge FMG text ids reported by peers (`boss_entity -> name_id`).
+    boss_names: HashMap<i32, i32>,
+    /// Cached resolved `(group, block_entry_idx, k_slot, bit_idx)` tuples for per-player flags in `flag_man`.
+    resolved_per_player: Option<(usize, std::collections::HashSet<(u8, u32, u8, u16)>)>,
+    /// True once `repair_corrupted_shop_stock_flags` has run after the current load settled.
+    shop_repaired_this_load: bool,
 }
 
 impl World {
@@ -599,6 +618,8 @@ impl World {
         }
         if fresh {
             // New session: the friend's state is unknown again.
+            self.resolved_per_player = None;
+            self.shop_repaired_this_load = false;
             self.epoch = self.links.epoch_of(joins.joined.last().copied().unwrap_or(PeerId::HOST)).unwrap_or(net.epoch());
             self.known.clear();
             self.dirty.clear();
@@ -625,6 +646,7 @@ impl World {
                 p.down = false;
             }
             self.boss_announce.clear();
+            self.boss_names.clear();
             crate::doors::reset();
             self.intro.reset();
             self.talk_tagged.clear();
@@ -638,8 +660,22 @@ impl World {
             self.client_dump(net, now);
         }
         let settled = in_world_for >= SETTLE_AFTER_LOAD;
+        if !settled {
+            self.resolved_per_player = None;
+            self.shop_repaired_this_load = false;
+        }
         self.phase_check(net, peers, now, is_host, settled);
         let lost_before = self.lost;
+        let cur_fm = flag_man();
+        if settled
+            && !self.shop_repaired_this_load
+            && game::boss_state().is_none()
+            && !game::remnant()
+            && let Some(fm) = cur_fm
+        {
+            self.shop_repaired_this_load = true;
+            let _ = repair_corrupted_shop_stock_flags(fm);
+        }
 
         // Our flag writes -> dirty set.
         let count = hook::flag_ring_count();
@@ -658,7 +694,10 @@ impl World {
                 FlagEntry::Pending => break,
                 FlagEntry::Lost => self.lost += 1,
                 FlagEntry::Ready(id, on, bank) => {
-                    if bank == 0 && should_sync(id) {
+                    if bank == 0
+                        && should_sync(id)
+                        && !cur_fm.is_some_and(|fm| self.is_per_player_resolved(fm, id))
+                    {
                         *self.writes_per_id.entry(id).or_insert(0) += 1;
                         if !settled {
                             // The save's own value: remember it, so only a
@@ -777,6 +816,13 @@ impl World {
         // Our rest -> friend (not when the rest was the friend's).
         let rest = read::<i32>(base() + REST_NOW).unwrap_or(-1);
         if rest != -1 && rest != self.last_rest {
+            crate::idols::clear_grayout_on_rest(rest);
+            if game::boss_state().is_none()
+                && !game::remnant()
+                && let Some(fm) = flag_man()
+            {
+                let _ = repair_corrupted_shop_stock_flags(fm);
+            }
             let echo = self.rest_from_friend_at.is_some_and(|t| t.elapsed() < REST_ECHO_FOR);
             if !echo {
                 net.send_event(EV_REST, rest, game::current_block().unwrap_or(-1));
@@ -786,6 +832,14 @@ impl World {
                 }
                 log::line(&format!("world: rested at idol {rest}, told the friend"));
                 self.own_rest_now = true;
+                if is_host
+                    && game::boss_state().is_none()
+                    && !game::remnant()
+                    && self.peer_bosses().next().is_none()
+                    && let Some(fm) = flag_man()
+                {
+                    let _ = repair_undefeated_boss_flags(fm);
+                }
                 // Rest = reset for both (restsync.rs): our enemies just respawned.
                 crate::restsync::note(crate::restsync::Kind::Own, rest);
                 // A rest while we wait / are dead and releasing ends the wait too.
@@ -997,6 +1051,24 @@ impl World {
                         }
                     }
                 }
+                EV_BOSS_GAUGE => {
+                    if a > 0 && b > 0 {
+                        self.boss_names.insert(a, b);
+                    }
+                    if is_host {
+                        for p in peers.iter().map(|p| p.id).filter(|&p| p != from) {
+                            net.send_event_to(Dest::Peer(p), EV_BOSS_GAUGE, a, b);
+                        }
+                    }
+                }
+                EV_ENEMY_TARGET => {
+                    crate::nsession::on_enemy_target_event(a as u16, b as u8);
+                    if is_host {
+                        for p in peers.iter().map(|p| p.id).filter(|&p| p != from) {
+                            net.send_event_to(Dest::Peer(p), EV_ENEMY_TARGET, a, b);
+                        }
+                    }
+                }
                 _ => log::line(&format!("world: unknown event {kind} ({a}, {b})")),
             }
         }
@@ -1086,6 +1158,9 @@ impl World {
             }
             return;
         };
+        if self.is_per_player_resolved(fm, id) {
+            return;
+        }
         // Doors (doors.rs guard 3): a peer's OFF for a door flag that is on here is its
         // ObjAct toggle (vanilla doors never close again): dropped, and everyone hears ON
         // (host: the OFF queued for relay to the other clients is dropped too).
@@ -1113,6 +1188,8 @@ impl World {
         // Idols (idols.rs): the unlock flag alone leaves the idol unlit; light its bonfire entry.
         if on {
             crate::idols::note_flag_on(id);
+        } else {
+            crate::idols::note_grayout_cleared(id);
         }
         if self.received <= 30 || self.received % 100 == 0 {
             log::line(&format!("world: friend set flag {id} = {on} (#{})", self.received));
@@ -1145,6 +1222,9 @@ impl World {
     }
 
     fn apply_rest(&mut self, from: PeerId, idol: i32, block: i32) {
+        if idol > 0 {
+            crate::idols::clear_grayout_on_rest(idol);
+        }
         let here = game::current_block().unwrap_or(-2);
         self.rest_from_friend_at = Some(Instant::now());
         if from.is_host() && idol > 0 {
@@ -1256,6 +1336,11 @@ impl World {
     /// `id`'s boss fight (entity, since).
     pub fn peer_boss(&self, id: PeerId) -> Option<(i32, Instant)> {
         self.peer(id)?.boss
+    }
+
+    /// Boss HUD gauge FMG `name_id` synced by a peer for `entity`, if known.
+    pub fn peer_boss_name(&self, entity: i32) -> Option<i32> {
+        self.boss_names.get(&entity).copied()
     }
 
     /// `id` started a boss fight within `within` (survives its load; cleared by its death or
@@ -1566,6 +1651,8 @@ impl World {
         if !keep_items.is_empty() {
             log::line(&format!("world: kept {} of our own item flags across the join snapshot", keep_items.len()));
         }
+        let _ = repair_corrupted_shop_stock_flags(fm);
+        self.resolved_per_player = None;
         // Our hook never saw these writes, and `known` described our old
         // flags: start the change sync from scratch.
         self.known.clear();
@@ -1713,7 +1800,7 @@ static ITEM_FLAGS: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sy
 pub(crate) fn expand_shop_stock_flags(rows: &[(i32, i16)]) -> Vec<u32> {
     let mut sorted_flags: Vec<u32> = rows
         .iter()
-        .filter_map(|&(flag, _)| (flag > 0).then_some(flag as u32))
+        .filter_map(|&(flag, sell_qty)| (flag > 0 && sell_qty > 0).then_some(flag as u32))
         .collect();
     sorted_flags.sort_unstable();
     sorted_flags.dedup();
@@ -1753,33 +1840,43 @@ fn item_flags() -> Option<&'static std::collections::HashSet<u32>> {
     let repo = unsafe { SoloParamRepository::instance() }.ok()?;
     // Found by struct name: the vendor crate's fixed table indices are off by two
     // for some tables in 1.06 (SPEC-DEBUFF-SCALING.md), so they are not trusted.
-    let file = |name: &str| repo.params().find(|p| p.struct_name() == name).map(|p| &*p.data);
-    let lots_file = file(ITEMLOT_PARAM_ST::NAME)?;
-    let shops_file = file(SHOP_LINEUP_PARAM::NAME)?;
-    let mut set = std::collections::HashSet::new();
-    let mut i = 0;
-    while let Some(r) = unsafe { lots_file.get_row_by_index::<ITEMLOT_PARAM_ST>(i) } {
-        for f in [
-            r.get_item_flag_id(),
-            r.get_item_flag_id01(),
-            r.get_item_flag_id02(),
-            r.get_item_flag_id03(),
-            r.get_item_flag_id04(),
-            r.get_item_flag_id05(),
-            r.get_item_flag_id06(),
-            r.get_item_flag_id07(),
-            r.get_item_flag_id08(),
-        ] {
-            if f > 0 {
-                set.insert(f as u32);
-            }
-        }
-        i += 1;
+    // Iterate ALL matching tables so no split/patched shop or item-lot table is missed.
+    let files = |name: &str| -> Vec<&sekiro::fd4::ParamFile> {
+        repo.params().filter(|p| p.struct_name() == name).map(|p| &*p.data).collect()
+    };
+    let lot_files = files(ITEMLOT_PARAM_ST::NAME);
+    let shop_files = files(SHOP_LINEUP_PARAM::NAME);
+    if lot_files.is_empty() || shop_files.is_empty() {
+        return None;
     }
-    let lots = i;
-    let shop_rows: Vec<(i32, i16)> = unsafe { shops_file.rows::<SHOP_LINEUP_PARAM>() }
-        .map(|(_, r)| (r.event_flag(), r.sell_quantity()))
-        .collect();
+    let mut set = std::collections::HashSet::new();
+    let mut lots = 0usize;
+    for lots_file in lot_files {
+        let mut i = 0;
+        while let Some(r) = unsafe { lots_file.get_row_by_index::<ITEMLOT_PARAM_ST>(i) } {
+            for f in [
+                r.get_item_flag_id(),
+                r.get_item_flag_id01(),
+                r.get_item_flag_id02(),
+                r.get_item_flag_id03(),
+                r.get_item_flag_id04(),
+                r.get_item_flag_id05(),
+                r.get_item_flag_id06(),
+                r.get_item_flag_id07(),
+                r.get_item_flag_id08(),
+            ] {
+                if f > 0 {
+                    set.insert(f as u32);
+                }
+            }
+            i += 1;
+        }
+        lots += i;
+    }
+    let mut shop_rows: Vec<(i32, i16)> = Vec::new();
+    for shops_file in shop_files {
+        shop_rows.extend(unsafe { shops_file.rows::<SHOP_LINEUP_PARAM>() }.map(|(_, r)| (r.event_flag(), r.sell_quantity())));
+    }
     let shop_row_count = shop_rows.len();
     let expanded_shop = expand_shop_stock_flags(&shop_rows);
     let shop_flag_count = expanded_shop.len();
@@ -1787,7 +1884,7 @@ fn item_flags() -> Option<&'static std::collections::HashSet<u32>> {
     // Learned skills are event flags too (SkillParam `unlockEventFlag`): per player,
     // like items (ownworld.rs, 2026-10-23). Optional: a missing table only logs.
     let mut skills = 0;
-    if let Some(skill_file) = file(sekiro::param::SKILL_PARAM_ST::NAME) {
+    for skill_file in files(sekiro::param::SKILL_PARAM_ST::NAME) {
         let mut k = 0;
         while let Some(r) = unsafe { skill_file.get_row_by_index::<sekiro::param::SKILL_PARAM_ST>(k) } {
             if r.unlock_event_flag() > 0 && set.insert(r.unlock_event_flag() as u32) {
@@ -1796,11 +1893,24 @@ fn item_flags() -> Option<&'static std::collections::HashSet<u32>> {
             k += 1;
         }
     }
+    let mut skill_goods = 0;
+    for goods_file in files(sekiro::param::EQUIP_PARAM_GOODS_ST::NAME) {
+        let mut k = 0;
+        while let Some(r) = unsafe { goods_file.get_row_by_index::<sekiro::param::EQUIP_PARAM_GOODS_ST>(k) } {
+            if is_skill_or_unlock_goods(r.goods_type(), r.action_unlock_param_id())
+                && r.first_get_event_flag_id() > 0
+                && set.insert(r.first_get_event_flag_id() as u32)
+            {
+                skill_goods += 1;
+            }
+            k += 1;
+        }
+    }
     // Tutorial pop-ups (MenuTutorialParam begin/end flags): per player, so each player
     // sees a tutorial only where they trigger it themselves (live 2026-10-23: both players
     // got every pop-up).
     let mut tutorials = 0;
-    if let Some(tut_file) = file(sekiro::param::MENU_TUTORIAL_PARAM_ST::NAME) {
+    for tut_file in files(sekiro::param::MENU_TUTORIAL_PARAM_ST::NAME) {
         let mut k = 0;
         while let Some(r) = unsafe { tut_file.get_row_by_index::<sekiro::param::MENU_TUTORIAL_PARAM_ST>(k) } {
             for f in [r.begin_event_flag_id(), r.end_event_flag_id()] {
@@ -1815,10 +1925,16 @@ fn item_flags() -> Option<&'static std::collections::HashSet<u32>> {
         return None;
     }
     log::line(&format!(
-        "world: {} item/shop/skill/tutorial flags are per player ({lots} item lots, {shop_row_count} shop rows / {shop_flag_count} shop flag bits, {skills} skill flags, {tutorials} tutorial flags)",
+        "world: {} item/shop/skill/tutorial flags are per player ({lots} item lots, {shop_row_count} shop rows / {shop_flag_count} shop flag bits, {skills} skill flags, {skill_goods} skill/unlock goods flags, {tutorials} tutorial flags)",
         set.len()
     ));
     Some(ITEM_FLAGS.get_or_init(|| set))
+}
+
+/// Pure predicate: whether an `EquipParamGoods` row grants an ability, skill, or action
+/// unlock (e.g., Mikiri Counter, Mibu Breathing Technique, esoterics/latent skills).
+pub(crate) fn is_skill_or_unlock_goods(goods_type: u8, action_unlock_param_id: i32) -> bool {
+    action_unlock_param_id > 0 || matches!(goods_type, 8 | 9 | 10 | 12 | 13)
 }
 
 /// Idol unlock flags (BonfireWarpParam `eventflagId`), for the "new idol" notice.
@@ -1846,20 +1962,290 @@ fn is_item_flag(id: u32) -> bool {
     item_flags().is_some_and(|s| s.contains(&id))
 }
 
+fn record_key(fm: usize, id: u32) -> Option<(u8, u32, u8)> {
+    record_tuple(fm, id - id % 1000).map(|(g, b, k, _)| (g, b, k))
+}
+
+/// Builds the set of resolved `(group, block_entry_idx, k_slot, bit_idx)` tuples for every
+/// per-player flag (item/shop/skill/tutorial + per-player state + death penalty + ending/NG+),
+/// catching `(area, block)` aliases that share backing bytes with canonical `shared_records` bases.
+fn resolved_per_player_bits(fm: usize) -> std::collections::HashSet<(u8, u32, u8, u16)> {
+    let mut out = std::collections::HashSet::new();
+    let mut base_cache: HashMap<u32, Option<(u8, u32, u8)>> = HashMap::new();
+    let mut add = |id: u32| {
+        let base_id = id - id % 1000;
+        let key = *base_cache.entry(base_id).or_insert_with(|| record_key(fm, base_id));
+        if let Some((g, b, k)) = key {
+            out.insert((g, b, k, (id % 1000) as u16));
+        }
+    };
+    for id in (9500..=9599)
+        .chain(20..=30)
+        .chain(PER_PLAYER_STATE)
+        .chain(SCULPTOR_PROSTHETIC_HANDSHAKE)
+        .chain(SCULPTOR_PROSTHETIC_TOOLS)
+    {
+        add(id);
+    }
+    if let Some(items) = item_flags() {
+        for &id in items {
+            add(id);
+        }
+    }
+    out
+}
+
+/// Reads every per-player flag whose resolved record matches any record in `record_bases`.
+/// Used across record rewrites (`apply_dump` and `ownworld::restore`) so aliased `(area, block)`
+/// per-player flags are preserved alongside canonical-base flags.
+pub(crate) fn read_per_player_flags_for_records(
+    fm: usize,
+    record_bases: impl Iterator<Item = u32>,
+) -> Vec<(u32, bool)> {
+    let touched: std::collections::HashSet<(u8, u32, u8)> =
+        record_bases.filter_map(|b| record_key(fm, b)).collect();
+    if touched.is_empty() {
+        return Vec::new();
+    }
+    let get: extern "C" fn(usize, u32, bool) -> bool =
+        unsafe { std::mem::transmute(base() + GET_EVENT_FLAG_RVA) };
+    let mut base_cache: HashMap<u32, bool> = HashMap::new();
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut push_if_touched = |id: u32| {
+        if !seen_ids.insert(id) {
+            return;
+        }
+        let base_id = id - id % 1000;
+        let matches = *base_cache
+            .entry(base_id)
+            .or_insert_with(|| record_key(fm, base_id).is_some_and(|k| touched.contains(&k)));
+        if matches {
+            out.push((id, get(fm, id, false)));
+        }
+    };
+    for id in (9500..=9599)
+        .chain(20..=30)
+        .chain(PER_PLAYER_STATE)
+        .chain(SCULPTOR_PROSTHETIC_HANDSHAKE)
+        .chain(SCULPTOR_PROSTHETIC_TOOLS)
+    {
+        push_if_touched(id);
+    }
+    if let Some(items) = item_flags() {
+        for &id in items {
+            push_if_touched(id);
+        }
+    }
+    out
+}
+
+/// Writes `id` directly via `SetEventFlag` without emitting an outgoing change if `fm` is bank 0.
+pub(crate) fn set_flag_direct(fm: usize, id: u32, on: bool) {
+    let set: extern "C" fn(usize, u32, bool, bool) =
+        unsafe { std::mem::transmute(base() + SET_EVENT_FLAG_RVA) };
+    set(fm, id, on, false);
+}
+
+/// Writes a batch of `(flag_id, on)` pairs directly via `SetEventFlag`.
+pub(crate) fn write_flags_direct(fm: usize, flags: &[(u32, bool)]) {
+    let set: extern "C" fn(usize, u32, bool, bool) =
+        unsafe { std::mem::transmute(base() + SET_EVENT_FLAG_RVA) };
+    for &(id, on) in flags {
+        set(fm, id, on, false);
+    }
+}
+
+/// Pure predicate: true when a sold-out single-stock shop row represents a permanent,
+/// unconsumable unique good that is safe to restock (`event_flag = false`) if unowned.
+/// Strictly excludes consumables, craft/upgrade materials, Mask Fragments, Gourd Seeds,
+/// Prayer Beads, and quest/prosthetic hand-in items (where unowned != unpurchased).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_repairable_unique_shop_good(
+    equip_type: u8,
+    equip_id: i32,
+    sell_quantity: i16,
+    event_flag: i32,
+    goods_type: u8,
+    action_unlock_param_id: i32,
+    is_consume: bool,
+    is_discard: bool,
+    is_deposit: bool,
+    is_enhance: bool,
+    is_supple_item: bool,
+    max_num: i16,
+    is_craft_material: bool,
+) -> bool {
+    if equip_type != 3
+        || equip_id <= 0
+        || sell_quantity != 1
+        || event_flag <= 0
+        || is_discard
+        || is_deposit
+        || is_enhance
+        || is_craft_material
+    {
+        return false;
+    }
+    if is_supple_item {
+        return true;
+    }
+    if !is_consume && max_num == 1 {
+        return is_skill_or_unlock_goods(goods_type, action_unlock_param_id)
+            || matches!(equip_id, 2460..=2469)
+            || goods_type == 0;
+    }
+    false
+}
+
+/// Repairs shop stock flags corrupted by earlier co-op shop syncing: resets `event_flag = false`
+/// for permanent, unconsumable unique shop goods (`Floating Passage Text`, skill texts,
+/// refillable gourds, etc.) that the local player does not own. Safe in bank 0 only.
+pub(crate) fn repair_corrupted_shop_stock_flags(fm: usize) -> usize {
+    use fromsoftware_shared::FromStatic;
+    use sekiro::param::{
+        EQUIP_MTRL_SET_PARAM_ST, EQUIP_PARAM_GOODS_ST, ParamDef, SHOP_LINEUP_PARAM,
+    };
+    use sekiro::sprj::SoloParamRepository;
+
+    let Ok(repo) = (unsafe { SoloParamRepository::instance() }) else {
+        return 0;
+    };
+    let Some(goods_file) = repo
+        .params()
+        .find(|p| p.struct_name() == EQUIP_PARAM_GOODS_ST::NAME)
+        .map(|p| &*p.data)
+    else {
+        return 0;
+    };
+    let shop_files: Vec<&sekiro::fd4::ParamFile> = repo
+        .params()
+        .filter(|p| p.struct_name() == SHOP_LINEUP_PARAM::NAME)
+        .map(|p| &*p.data)
+        .collect();
+    if shop_files.is_empty() {
+        return 0;
+    }
+    let mut craft_materials = std::collections::HashSet::new();
+    for mtrl_file in repo
+        .params()
+        .filter(|p| p.struct_name() == EQUIP_MTRL_SET_PARAM_ST::NAME)
+        .map(|p| &*p.data)
+    {
+        for (_, m) in unsafe { mtrl_file.rows::<EQUIP_MTRL_SET_PARAM_ST>() } {
+            for id in [
+                m.material_id01(),
+                m.material_id02(),
+                m.material_id03(),
+                m.material_id04(),
+                m.material_id05(),
+            ] {
+                if id > 0 {
+                    craft_materials.insert(id as u32);
+                }
+            }
+        }
+    }
+
+    let get: extern "C" fn(usize, u32, bool) -> bool =
+        unsafe { std::mem::transmute(base() + GET_EVENT_FLAG_RVA) };
+    let set: extern "C" fn(usize, u32, bool, bool) =
+        unsafe { std::mem::transmute(base() + SET_EVENT_FLAG_RVA) };
+    let mut checked = std::collections::HashSet::new();
+    let mut repaired = 0usize;
+    for shops_file in shop_files {
+        for (_, r) in unsafe { shops_file.rows::<SHOP_LINEUP_PARAM>() } {
+            let equip_type = r.equip_type();
+            let equip_id = r.equip_id();
+            let sell_qty = r.sell_quantity();
+            let flag = r.event_flag();
+            if equip_type != 3 || equip_id <= 0 || sell_qty != 1 || flag <= 0 {
+                continue;
+            }
+            if !checked.insert((flag as u32, equip_id as u32)) {
+                continue;
+            }
+            if !get(fm, flag as u32, false) {
+                continue;
+            }
+            let Some(g) = (unsafe { goods_file.get_row_by_id::<EQUIP_PARAM_GOODS_ST>(equip_id as u32) })
+            else {
+                continue;
+            };
+            if !is_repairable_unique_shop_good(
+                equip_type,
+                equip_id,
+                sell_qty,
+                flag,
+                g.goods_type(),
+                g.action_unlock_param_id(),
+                g.is_consume(),
+                g.is_discard(),
+                g.is_deposit(),
+                g.is_enhance(),
+                g.is_supple_item(),
+                g.max_num(),
+                craft_materials.contains(&(equip_id as u32)),
+            ) {
+                continue;
+            }
+            if crate::keyitems::owns_goods(equip_id as u32) == Some(false) {
+                set(fm, flag as u32, false, false);
+                repaired += 1;
+                let name = crate::items::goods_name(equip_id as u32).unwrap_or_else(|| "?".into());
+                log::line(&format!(
+                    "world: repaired corrupted shop stock flag {flag} = false for unowned permanent item goods {equip_id} ('{name}')"
+                ));
+            }
+        }
+    }
+    repaired
+}
+
 impl World {
+    /// True if `id` is a per-player flag directly OR aliases (same resolved `FlagRecord` slot
+    /// and bit offset) to any per-player flag.
+    fn is_per_player_resolved(&mut self, fm: usize, id: u32) -> bool {
+        if is_item_flag(id) || per_player_state(id) || (9500..=9599).contains(&id) || (20..=30).contains(&id) {
+            return true;
+        }
+        let Some((g, b, k)) = record_key(fm, id) else {
+            return false;
+        };
+        let needs_rebuild = !matches!(&self.resolved_per_player, Some((prev_fm, _)) if *prev_fm == fm);
+        if needs_rebuild {
+            self.resolved_per_player = Some((fm, resolved_per_player_bits(fm)));
+        }
+        let Some((_, set)) = &self.resolved_per_player else {
+            return false;
+        };
+        set.contains(&(g, b, k, (id % 1000) as u16))
+    }
+
     /// Our own item/shop flags inside the shared records the join dump will
     /// overwrite (the host's pickups must not take our items).
+    /// Matches by resolved `(group, block_entry, k)` tuple rather than literal `base_id` so
+    /// aliased `(area, block)` shop/item records are never wiped on join.
     fn own_item_flags(&self, fm: usize, record_bases: impl Iterator<Item = u32>) -> Vec<(u32, bool)> {
         let Some(items) = item_flags() else {
             log::line("world: WARNING item_flags unavailable during join snapshot; per-player item/shop flags could not be preserved");
             return Vec::new();
         };
+        let touched: std::collections::HashSet<(u8, u32, u8)> =
+            record_bases.filter_map(|b| record_key(fm, b)).collect();
+        if touched.is_empty() {
+            return Vec::new();
+        }
         let get: extern "C" fn(usize, u32, bool) -> bool = unsafe { std::mem::transmute(base() + GET_EVENT_FLAG_RVA) };
-        // A record covers 1000 flags from its base id.
-        let bases: std::collections::HashSet<u32> = record_bases.collect();
+        let mut base_cache: HashMap<u32, bool> = HashMap::new();
         items
             .iter()
-            .filter(|&&id| bases.contains(&(id - id % 1000)))
+            .filter(|&&id| {
+                let base_id = id - id % 1000;
+                *base_cache
+                    .entry(base_id)
+                    .or_insert_with(|| record_key(fm, base_id).is_some_and(|k| touched.contains(&k)))
+            })
             .map(|&id| (id, get(fm, id, false)))
             .collect()
     }
@@ -1883,6 +2269,7 @@ impl World {
             // A load: its own init writes are not news; a new baseline once it settles.
             self.shadow = None;
             self.diff_due = None;
+            self.resolved_per_player = None;
         }
         self.prev_in_world = in_world_for;
         if in_world_for < SETTLE_AFTER_LOAD {
@@ -1916,7 +2303,7 @@ impl World {
         let changed = changed_flags(&shadow, &cur);
         let mut n = 0;
         for &(id, on) in &changed {
-            if !should_sync(id) || self.known.get(&id) == Some(&on) || self.dirty.get(&id) == Some(&on) {
+            if !should_sync(id) || self.is_per_player_resolved(fm, id) || self.known.get(&id) == Some(&on) || self.dirty.get(&id) == Some(&on) {
                 continue;
             }
             // Same door guard as the ring path (doors.rs).
@@ -2360,6 +2747,147 @@ pub(crate) fn write_phase(fm: usize, mask: u32) {
     }
 }
 
+/// Current Idol rest event value (`REST_NOW`, `-1` when not resting).
+pub(crate) fn current_rest_idol() -> i32 {
+    read::<i32>(base() + REST_NOW).unwrap_or(-1)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RepairOutcome {
+    pub cleared: usize,
+    pub restored: usize,
+    pub reload_boss: Option<&'static str>,
+}
+
+/// Repairs boss flags safely in the real world (bank 0):
+/// - NEVER clears an encounter's `defeat_flag` (`93xx`).
+/// - Restores wiped `defeat_flag`s when strictly proven defeated in the current NG cycle
+///   (e.g. post-defeat Idol unlocked, downstream flag on, or NG0 Memory/Remnant owned).
+/// - Completes missing persistent entity flags (`10_000_000 + hbd_final`) for defeated bosses.
+/// - Clears stale entity/phase flags ONLY for genuinely undefeated bosses.
+/// Must only be called outside active boss fights in bank 0.
+pub(crate) fn repair_undefeated_boss_flags(fm: usize) -> RepairOutcome {
+    let get: extern "C" fn(usize, u32, bool) -> bool = unsafe { std::mem::transmute(base() + GET_EVENT_FLAG_RVA) };
+    let set: extern "C" fn(usize, u32, bool, bool) = unsafe { std::mem::transmute(base() + SET_EVENT_FLAG_RVA) };
+    let mut out = RepairOutcome::default();
+    let s17_paged = record_size(fm, 11_700_000).is_some();
+    let ng = game::ng_cycle();
+    for enc in crate::bosses::ENCOUNTERS {
+        if enc.scripted_loss {
+            continue;
+        }
+        let defeat_on = get(fm, enc.defeat_flag, false);
+        let successor_defeated = enc.defeat_flag == 9304 && get(fm, 9307, false);
+        let any_loaded = enc.entities.iter().any(|&e| game::chr_by_entity_id(e).is_some());
+        let any_active_in_world = enc.entities.iter().any(|&e| game::chr_by_entity_id(e).is_some_and(game::chr_visually_active));
+
+        if !defeat_on {
+            let post_idol_on = enc.post_defeat_idol_flag > 0 && get(fm, enc.post_defeat_idol_flag, false);
+            let any_downstream = enc.downstream_flags.iter().any(|&f| get(fm, f, false));
+            let owns_mem = ng == Some(0) && crate::keyitems::owns_boss_memory_or_remnant(enc.reward_lot);
+            if crate::bosses::proven_defeated_in_cycle(ng, post_idol_on, any_downstream, owns_mem) {
+                set(fm, enc.defeat_flag, true, false);
+                out.restored += 1;
+                if let Some(pef) = crate::bosses::primary_entity_flag(enc)
+                    && record_size(fm, pef - pef % 1000).is_some()
+                    && !get(fm, pef, false)
+                {
+                    set(fm, pef, true, false);
+                    out.restored += 1;
+                }
+                if enc.defeat_flag == 9304 {
+                    if s17_paged && !get(fm, 11_700_801, false) {
+                        set(fm, 11_700_801, true, false);
+                        out.restored += 1;
+                    }
+                    if !get(fm, 8303, false) {
+                        set(fm, 8303, true, false);
+                        out.restored += 1;
+                    }
+                }
+                log::line(&format!(
+                    "world: restored wiped defeat flag {} for {} (ng={ng:?}, idol={post_idol_on}, downstream={any_downstream}, mem_or_rem={owns_mem})",
+                    enc.defeat_flag, enc.name
+                ));
+                if any_loaded {
+                    out.reload_boss.get_or_insert(enc.name);
+                }
+                continue;
+            }
+
+            let mut enc_cleared = 0usize;
+            for stale in crate::bosses::undefeated_boss_stale_flags(enc) {
+                if get(fm, stale, false) {
+                    set(fm, stale, false, false);
+                    enc_cleared += 1;
+                    log::line(&format!(
+                        "world: repaired stale boss flag {stale} for undefeated {} (defeat flag {} off)",
+                        enc.name, enc.defeat_flag
+                    ));
+                }
+            }
+            if enc.defeat_flag == 9304 && !successor_defeated && get(fm, 8303, false) {
+                set(fm, 8303, false, false);
+                enc_cleared += 1;
+                log::line("world: repaired stale flag 8303 for undefeated Guardian Ape (defeat flag 9304 off)");
+            }
+            out.cleared += enc_cleared;
+            if enc_cleared > 0 && any_loaded {
+                out.reload_boss.get_or_insert(enc.name);
+            }
+        } else if let Some(pef) = crate::bosses::primary_entity_flag(enc)
+            && record_size(fm, pef - pef % 1000).is_some()
+            && crate::bosses::needs_entity_flag_completion(true, Some(get(fm, pef, false)))
+        {
+            set(fm, pef, true, false);
+            out.restored += 1;
+            if enc.defeat_flag == 9304 {
+                if s17_paged && !get(fm, 11_700_801, false) {
+                    set(fm, 11_700_801, true, false);
+                    out.restored += 1;
+                }
+                if !get(fm, 8303, false) {
+                    set(fm, 8303, true, false);
+                    out.restored += 1;
+                }
+            }
+            log::line(&format!(
+                "world: completed missing entity flag {pef} for defeated {} (defeat flag {} on)",
+                enc.name, enc.defeat_flag
+            ));
+            if any_active_in_world {
+                out.reload_boss.get_or_insert(enc.name);
+            }
+        }
+    }
+    out
+}
+
+/// Logs Guardian Ape defeat/entity/region flags (`9304`, `9307`, `8303`, `11700800`,
+/// `11700801`, `11700003`, `11700013`, and ON flags in `11705800..=11705849`, noting
+/// `11705834` separately) for diagnosing Phase-2 state.
+pub(crate) fn log_guardian_ape_diagnostics(fm: usize, reason: &str) {
+    let get: extern "C" fn(usize, u32, bool) -> bool = unsafe { std::mem::transmute(base() + GET_EVENT_FLAG_RVA) };
+    let b = |id: u32| u8::from(get(fm, id, false));
+    let mut k5_on = Vec::new();
+    for id in 11_705_800u32..=11_705_849 {
+        if id != 11_705_834 && get(fm, id, false) {
+            k5_on.push(id);
+        }
+    }
+    log::line(&format!(
+        "world: guardian ape diag ({reason}): 9304={} 9307={} 8303={} 11700800={} 11700801={} 11700003={} 11700013={} 11705834={} other_k5_on={k5_on:?}",
+        b(9304),
+        b(9307),
+        b(8303),
+        b(11_700_800),
+        b(11_700_801),
+        b(11_700_003),
+        b(11_700_013),
+        b(11_705_834),
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2391,5 +2919,56 @@ mod tests {
         assert!(!should_respawn_on_peer_wipe(false, Duration::from_secs(14)));
         assert!(should_respawn_on_peer_wipe(true, Duration::from_secs(2)));
         assert!(should_respawn_on_peer_wipe(false, Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn skill_or_unlock_goods_cover_abilities_and_leave_normal_items() {
+        assert!(is_skill_or_unlock_goods(1, 5000));
+        assert!(is_skill_or_unlock_goods(8, -1));
+        assert!(is_skill_or_unlock_goods(12, 0));
+        assert!(!is_skill_or_unlock_goods(0, -1));
+        assert!(!is_skill_or_unlock_goods(1, -1));
+        assert!(!is_skill_or_unlock_goods(2, 0));
+    }
+
+    #[test]
+    fn phase_transitions_and_monkey_captures_never_sync() {
+        for id in [11_115_802, 11_115_803, 11_005_802, 11_005_812, 11_005_641, 12_000_801, 12_000_804] {
+            assert!(!should_sync(id), "expected !should_sync({id})");
+        }
+        assert!(should_sync(9304), "Guardian Ape defeat flag syncs");
+        assert!(should_sync(9305), "Folding Screen Monkeys defeat flag syncs");
+    }
+
+    #[test]
+    fn expand_shop_stock_ignores_infinite_rows_when_sizing_gap() {
+        // An infinite/dummy row (sell_qty <= 0) at +2 must not truncate a neighboring finite
+        // multi-bit counter at +0; only finite positive-stock rows act as upper bounds.
+        let got = expand_shop_stock_flags(&[(71_100_900, 5), (71_100_902, -1)]);
+        let expected: Vec<u32> = (71_100_900..=71_100_907).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn repairable_unique_shop_good_filters_safely() {
+        // Floating Passage Text (2461) / Anti-Air Deathblow Text (2462): key text in 2460..=2469, max 1, unconsumable.
+        assert!(is_repairable_unique_shop_good(3, 2461, 1, 71_100_900, 1, -1, false, false, false, false, false, 1, false));
+        assert!(is_repairable_unique_shop_good(3, 2462, 1, 71_100_901, 1, -1, false, false, false, false, false, 1, false));
+        // Refillable elemental gourds (Withered Red / Mottled Purple / Green Mossy Gourd).
+        assert!(is_repairable_unique_shop_good(3, 3300, 1, 71_100_902, 0, -1, true, false, false, false, true, 1, false));
+        // Explicit skill/unlock goods & reusable quick-slot max=1 non-consumables.
+        assert!(is_repairable_unique_shop_good(3, 5000, 1, 71_100_903, 1, 9001, false, false, false, false, false, 1, false));
+        assert!(is_repairable_unique_shop_good(3, 3500, 1, 71_100_904, 0, -1, false, false, false, false, false, 1, false));
+
+        // Reject consumables, multi-stock items, non-goods, discardable/depositable, enhancement/craft materials.
+        assert!(!is_repairable_unique_shop_good(3, 2461, 2, 71_100_900, 1, -1, false, false, false, false, false, 1, false));
+        assert!(!is_repairable_unique_shop_good(0, 2461, 1, 71_100_900, 1, -1, false, false, false, false, false, 1, false));
+        assert!(!is_repairable_unique_shop_good(3, 1000, 1, 71_100_905, 0, -1, true, false, false, false, false, 1, false));
+        assert!(!is_repairable_unique_shop_good(3, 2461, 1, 71_100_900, 1, -1, false, true, false, false, false, 1, false));
+        assert!(!is_repairable_unique_shop_good(3, 2461, 1, 71_100_900, 1, -1, false, false, true, false, false, 1, false));
+        assert!(!is_repairable_unique_shop_good(3, 4100, 1, 71_100_906, 1, -1, false, false, false, true, false, 99, false));
+        assert!(!is_repairable_unique_shop_good(3, 4200, 1, 71_100_907, 1, -1, false, false, false, false, false, 1, true));
+        // Generic Key Item (e.g. Mask Fragment, Robert's Firecrackers, Iron Fortress) rejected to prevent duplication after hand-in/merge.
+        assert!(!is_repairable_unique_shop_good(3, 2430, 1, 71_100_908, 1, -1, false, false, false, false, false, 1, false));
     }
 }

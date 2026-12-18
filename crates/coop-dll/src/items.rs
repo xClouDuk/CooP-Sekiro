@@ -102,9 +102,10 @@ enum Kind {
     Host = 0,
     Join = 1,
     Leave = 2,
+    Pvp = 3,
 }
 
-const KINDS: [Kind; 3] = [Kind::Host, Kind::Join, Kind::Leave];
+const KINDS: [Kind; 4] = [Kind::Host, Kind::Join, Kind::Leave, Kind::Pvp];
 
 /// `wide!("text")`: a NUL-terminated UTF-16 static (ASCII only), never freed.
 macro_rules! wide {
@@ -128,6 +129,7 @@ macro_rules! wide {
 const HOST_NAME: &str = "Kindred Bell";
 const JOIN_NAME: &str = "Kindred Charm";
 const LEAVE_NAME: &str = "Severed Thread";
+const PVP_NAME: &str = "Crimson Thread";
 
 /// Players in the session now (puppet.rs publishes it every frame; 1 = solo).
 fn session_players() -> u8 {
@@ -145,26 +147,30 @@ fn name_of(kind: Kind) -> &'static str {
         Kind::Host => HOST_NAME,
         Kind::Join => JOIN_NAME,
         Kind::Leave => LEAVE_NAME,
+        Kind::Pvp => PVP_NAME,
     }
 }
 
-/// Icon id per item. `None` = borrow a vanilla icon (`ICON_SOURCES`). 251 / 552 / 962 are
+/// Icon id per item. `None` = borrow a vanilla icon (`ICON_SOURCES`). 251 / 552 / 962 / 901 are
 /// unused vanilla icon cells that icons.rs repaints in memory while the menu TPF loads
 /// (custom_icons = 1); otherwise they show the vanilla art.
 const HOST_ICON: Option<u16> = Some(251);
 const JOIN_ICON: Option<u16> = Some(552);
 const LEAVE_ICON: Option<u16> = Some(962);
-const ICON_OVERRIDE: [Option<u16>; 3] = [HOST_ICON, JOIN_ICON, LEAVE_ICON];
+const PVP_ICON: Option<u16> = Some(crate::icons::PVP_ICON);
+const ICON_OVERRIDE: [Option<u16>; 4] = [HOST_ICON, JOIN_ICON, LEAVE_ICON, PVP_ICON];
 
 /// Vanilla goods whose icon each item borrows (English names, first found wins; the
 /// template's icon if none is found). Logged at start.
-const ICON_SOURCES: [&[&str]; 3] = [
+const ICON_SOURCES: [&[&str]; 4] = [
     // Kindred Bell: a bell.
     &["Bell Demon", "Bell Charm"],
     // Kindred Charm: a charm / idol.
     &["Homeward Idol", "Kuro's Charm"],
     // Severed Thread: something broken.
     &["Ceramic Shard", "Fistful of Ash"],
+    // Crimson Thread: a crimson lure/item.
+    &["Red Lump", "Scrap Iron"],
 ];
 
 /// (name, info, caption) for `kind`.
@@ -185,11 +191,16 @@ fn texts(kind: Kind) -> [*const u16; 3] {
             wide!("Leave the shared world / close your world to companions."),
             wide!("A red thread, cut clean.\nWhat was bound is bound no longer.\n\nUse to leave a companion's world, or to close\nyour own. When the host closes their world,\nthe companion returns to their own."),
         ],
+        Kind::Pvp => [
+            wide!("Crimson Thread"),
+            wide!("Toggles dueling stance. Friendly combat begins only between companions who have both bound the Crimson Thread."),
+            wide!("A length of blood-dyed silk thread that binds kindred shinobi in mutual trial.\n\nToggles dueling stance. Friendly combat begins only between companions who have both bound the Crimson Thread.\n\nTo draw one's blade against an ally without warning is the way of a common bandit, not a shinobi. Only when both wolves take hold of the scarlet cord does a true spar begin."),
+        ],
     }
 }
 
 /// Param ids of the rows we use (0 = not chosen yet), by `Kind`.
-static IDS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static IDS: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 static NAME_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static INFO_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static CAPTION_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -474,7 +485,7 @@ struct State {
     /// That rest was at the temple idol itself.
     rested_at_temple: bool,
     in_world_since: Option<Instant>,
-    cooldown: [Option<Instant>; 3],
+    cooldown: [Option<Instant>; 4],
     title_seen: u32,
     /// After a title trip: waiting for the next world (player gone once, then back).
     hold: Option<bool>,
@@ -518,14 +529,18 @@ fn referenced_ids(repo: &SoloParamRepository) -> Option<std::collections::HashSe
     Some(set)
 }
 
-/// Finds our three rows, the template and the icons. Logs the choice; None = refused.
-fn pick_rows() -> Option<Rows> {
+/// Finds our four rows, the template and the icons. Logs the choice when `log_errors` is set; None = refused or not ready yet.
+fn pick_rows(log_errors: bool) -> Option<Rows> {
     if std::mem::size_of::<EQUIP_PARAM_GOODS_ST>() != ROW_SIZE {
-        log::line("items: ERROR EquipParamGoods row size is not 0xA0, items off");
+        if log_errors {
+            log::line("items: ERROR EquipParamGoods row size is not 0xA0, items off");
+        }
         return None;
     }
     if !items_hooked() {
-        log::line("items: ERROR text or use hooks missing (game version?), items off");
+        if log_errors {
+            log::line("items: ERROR text or use hooks missing (game version?), items off");
+        }
         return None;
     }
     let msg = msg_repo()?;
@@ -536,7 +551,7 @@ fn pick_rows() -> Option<Rows> {
     let mut candidates: Vec<u32> = Vec::new();
     let mut template: Option<(usize, u32, EQUIP_PARAM_GOODS_ST)> = None;
     // (rank in ICON_SOURCES, source name, source id, icon) per kind.
-    let mut icons: [Option<(usize, &str, u32, u16)>; 3] = [None, None, None];
+    let mut icons: [Option<(usize, &str, u32, u16)>; 4] = [None, None, None, None];
     for (id, row) in unsafe { file.rows::<EQUIP_PARAM_GOODS_ST>() } {
         let name_p = vanilla_text(msg, id, false);
         if name_p == base + MISSING_NAME_RVA {
@@ -579,20 +594,31 @@ fn pick_rows() -> Option<Rows> {
         }
     }
     let Some((_, template_id, template)) = template else {
-        log::line("items: ERROR no template consumable found, items off");
+        if log_errors {
+            log::line("items: ERROR no template consumable found, items off");
+        }
         return None;
     };
-    if candidates.len() < 3 {
-        log::line("items: ERROR fewer than 3 unnamed unused goods rows, items off");
+    if candidates.len() < 4 {
+        if log_errors {
+            log::line("items: ERROR fewer than 4 unnamed unused goods rows, items off");
+        }
         return None;
     }
-    // The three highest ids, deterministic for every player with the same game data.
+    // Keep Host/Join/Leave at the 3 highest ids for v1.3.x save compatibility, and place Crimson Thread (Pvp) right before them.
     candidates.sort_unstable();
-    let chosen = [candidates[candidates.len() - 3], candidates[candidates.len() - 2], candidates[candidates.len() - 1]];
+    let n = candidates.len();
+    let chosen = [candidates[n - 3], candidates[n - 2], candidates[n - 1], candidates[n - 4]];
     let mut rows = Vec::new();
     for (i, kind) in KINDS.into_iter().enumerate() {
         let id = chosen[i];
         let mut r = template.clone();
+        // Sanitize repurposed dev/unused goods rows (`999996..=999999`) before save inventory load
+        // so stray action-unlock / virtual-weapon / spell-effect fields cannot grant skills early.
+        r.set_goods_type(0);
+        r.set_action_unlock_param_id(-1);
+        r.set_ref_virtual_wep_id(-1);
+        r.set_sp_effect_category(0);
         r.set_ref_id_default(-1);
         r.set_ref_id_1(-1);
         r.set_ref_category(0);
@@ -751,7 +777,9 @@ impl State {
             Some(None) => STAGE_FAILED,
             None => STAGE_UNKNOWN,
             Some(Some(_)) => {
-                let have = [Kind::Host, Kind::Join].iter().all(|&k| owns(IDS[k as usize].load(Ordering::Acquire)) == Some(true));
+                let have = [Kind::Host, Kind::Join, Kind::Leave, Kind::Pvp]
+                    .iter()
+                    .all(|&k| owns(IDS[k as usize].load(Ordering::Acquire)) == Some(true));
                 if have {
                     STAGE_READY
                 } else if self.temple_unlocked() {
@@ -767,7 +795,8 @@ impl State {
     fn on_use(&mut self, kind: Kind, now: Instant) {
         // The Bell's second use confirms a resync (resync.rs, 0.7-5 s after the first).
         let resync_confirm = kind == Kind::Host && crate::resync::confirm_pending();
-        if !resync_confirm && self.cooldown[kind as usize].is_some_and(|t| now.duration_since(t) < COOLDOWN) {
+        let cd = if kind == Kind::Pvp { Duration::from_millis(400) } else { COOLDOWN };
+        if !resync_confirm && self.cooldown[kind as usize].is_some_and(|t| now.duration_since(t) < cd) {
             return;
         }
         self.cooldown[kind as usize] = Some(now);
@@ -819,6 +848,7 @@ impl State {
                 Some(if session_players() > 2 { "Close your world to your companions?" } else { "Close your world to your companion?" })
             }
             Kind::Leave => Some("Sever the bond and leave the shared world?"),
+            Kind::Pvp => None,
         }
     }
 
@@ -882,6 +912,8 @@ impl State {
                 "You are not in co-op.".into()
             }
             Kind::Leave => {
+                crate::pvp::on_session_end();
+                crate::bossaggro::on_session_end();
                 net::set_intent(Intent::Solo);
                 // A client's Thread leaves alone (the others stay with the host); the
                 // host's closes the world for everyone.
@@ -895,6 +927,10 @@ impl State {
                     Link::Searching => "Stopped searching.".into(),
                     Link::Off => "Co-op stopped.".into(),
                 }
+            }
+            Kind::Pvp => {
+                crate::pvp::toggle();
+                return;
             }
         };
         log::line(&format!("items: used {} -> {text}", name_of(kind)));
@@ -915,6 +951,22 @@ impl State {
             self.confirm = None;
             net::on_title();
         }
+        // Patch unused goods rows (`999996..=999999`) as soon as params exist on the title screen,
+        // before save load inspects inventory items for `action_unlock_param_id` unlocks.
+        if ENABLED.load(Ordering::Relaxed) {
+            if self.rows.is_none() {
+                if let Some(rows) = pick_rows(false) {
+                    apply_rows(&rows);
+                    self.last_apply = Some(now);
+                    self.rows = Some(Some(rows));
+                }
+            } else if let Some(Some(rows)) = &self.rows
+                && self.last_apply.is_none_or(|t| now.duration_since(t) >= APPLY_EVERY)
+            {
+                self.last_apply = Some(now);
+                apply_rows(rows);
+            }
+        }
         let Some(_) = player else {
             self.in_world_since = None;
             if self.hold == Some(false) {
@@ -931,17 +983,17 @@ impl State {
         if !ENABLED.load(Ordering::Relaxed) {
             return;
         }
-        if self.rows.is_none() && in_world >= Duration::from_secs(1) {
-            self.rows = Some(pick_rows());
+        if self.rows.is_none() && should_lock_pick_failure(Some(in_world)) {
+            self.rows = Some(pick_rows(true));
+            if let Some(Some(rows)) = &self.rows {
+                apply_rows(rows);
+                self.last_apply = Some(now);
+            }
         }
         if self.temple.is_none() && in_world >= Duration::from_secs(1) {
             self.temple = Some(find_temple());
         }
-        let Some(Some(rows)) = &self.rows else { return };
-        if self.last_apply.is_none_or(|t| now.duration_since(t) >= APPLY_EVERY) {
-            self.last_apply = Some(now);
-            apply_rows(rows);
-        }
+        let Some(Some(_rows)) = &self.rows else { return };
 
         // Our own rest at an idol (also a mirrored one: harmless, it only gives missing items).
         let rest = read::<i32>(module_base() + REST_NOW).unwrap_or(-1);
@@ -994,6 +1046,12 @@ impl State {
     }
 }
 
+/// Only treat `pick_rows` returning `None` as a permanent setup failure after 1 s in-world;
+/// on the title screen before params finish loading we keep retrying silently.
+fn should_lock_pick_failure(in_world: Option<Duration>) -> bool {
+    in_world.is_some_and(|d| d >= Duration::from_secs(1))
+}
+
 /// Once per frame on the game thread, before the rest of the mod.
 pub fn on_frame() {
     if let Some(lobby_id) = crate::steam::poll_invite() {
@@ -1025,5 +1083,12 @@ mod full_tests {
         assert_eq!(full_text(3, 4), None);
         assert_eq!(full_text(4, 4).as_deref(), Some("This world is full (4/4)."));
         assert_eq!(full_text(6, 6).as_deref(), Some("This world is full (6/6)."));
+    }
+
+    #[test]
+    fn early_title_row_init_only_locks_failure_after_in_world_settle() {
+        assert!(!should_lock_pick_failure(None));
+        assert!(!should_lock_pick_failure(Some(Duration::from_millis(999))));
+        assert!(should_lock_pick_failure(Some(Duration::from_secs(1))));
     }
 }

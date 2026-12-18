@@ -40,8 +40,9 @@ use crate::world::{self, World};
 /// Settings file `boss_start_gate` ([GAMEPLAY], default 1).
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// Nearer than this to the friend (same block) = in their fight.
-pub const NEAR_M: f32 = 60.0;
+/// Nearer than this to the friend (same block) = near their fight (announcement only;
+/// held fight-start flags stay held until fight end so fog walls never lock clients out).
+pub const NEAR_M: f32 = 10.0;
 const PRE_HOLD: Duration = Duration::from_secs(4);
 const PRE_HOLD_LEARNED: Duration = Duration::from_secs(90);
 /// Gated flags applied this long before the friend's `EV_BOSS(1)` belong to its start.
@@ -62,6 +63,11 @@ pub fn gated_kind(id: u32) -> bool {
         0 => (1000..2000).contains(&id),
         _ => false,
     }
+}
+
+/// Group-1 k=5 upper flags (`1AAB5800..=1AAB5999`): Sekiro EMEVD boss-arena / fog-wall flags.
+pub fn is_boss_arena_flag(id: u32) -> bool {
+    id / 10_000_000 % 10 == 1 && id / 1000 % 10 == 5 && (id % 1000) >= 800 && !crate::bosses::is_phase_flag(id)
 }
 
 /// "entity flag flag ..." per line; bad lines and tokens are skipped.
@@ -116,6 +122,7 @@ struct PeerGate {
     /// Context from the last frame (bossrules.rs `tick`).
     ready: bool,
     away: bool,
+    own_emevd_boss: bool,
     epoch: u64,
     fight: Option<Fight>,
     /// Waiting flags of this peer while no fight runs: (id, on, since, learned).
@@ -239,20 +246,25 @@ fn gate_flag(pg: &mut PeerGate, learned: bool, id: u32, on: bool, now: Instant) 
     if !pg.ready {
         return (false, false);
     }
-    if !pg.away {
-        // Near that peer: this newer value wins over anything still waiting.
+    if pg.fight.is_some() {
+        if !pg.own_emevd_boss {
+            pg.pre.retain(|e| e.0 != id);
+            pg.hold(id, on);
+            return (true, true);
+        }
+        // In our own EMEVD fight as well: this newer value wins over anything still waiting.
         pg.pre.retain(|e| e.0 != id);
         pg.held.retain(|e| e.0 != id);
         return (false, false);
     }
-    if pg.fight.is_some() {
+    if pg.away || (!pg.own_emevd_boss && (learned || is_boss_arena_flag(id))) {
         pg.pre.retain(|e| e.0 != id);
-        pg.hold(id, on);
-        return (true, true);
+        pg.pre.push((id, on, now, learned));
+        return (true, false);
     }
     pg.pre.retain(|e| e.0 != id);
-    pg.pre.push((id, on, now, learned));
-    (true, false)
+    pg.held.retain(|e| e.0 != id);
+    (false, false)
 }
 
 /// world.rs, for every flag change of another player before it is applied; `origin` is the
@@ -298,7 +310,7 @@ pub fn friend_boss_event(from: PeerId, a: i32, entity: i32) {
                 for (id, on, ..) in waiting {
                     pg.hold(id, on);
                 }
-                pg.revert_due = first && pg.away;
+                pg.revert_due = first && !pg.own_emevd_boss;
                 let away = pg.away;
                 let learned = g.learn(entity, ids.iter().copied());
                 log::line(&format!(
@@ -331,20 +343,25 @@ pub fn learn_own(entity: i32, entries: &[(i64, u32, bool)]) {
     });
 }
 
-/// Some peer's fight is running here without us (for the announcement).
+/// Some peer's fight is running here without our EMEVD arena active (for the announcement).
 pub fn holding_friend_fight() -> bool {
-    ENABLED.load(Ordering::Relaxed) && with(|g| g.peers.values().any(|p| p.fight.is_some() && p.away)).unwrap_or(false)
+    ENABLED.load(Ordering::Relaxed)
+        && with(|g| g.peers.values().any(|p| p.fight.is_some() && (p.away || !p.own_emevd_boss))).unwrap_or(false)
 }
 
-/// The waiting flags split into due now and still waiting: away, a flag is due after
-/// `PRE_HOLD` (a learned start flag after `PRE_HOLD_LEARNED`); near, at once.
+/// The waiting flags split into due now and still waiting: when held (`away`, or a boss
+/// arena / learned start flag without our own EMEVD fight active), waits `PRE_HOLD` /
+/// `PRE_HOLD_LEARNED`; otherwise due at once.
 fn split_pre(
     pre: Vec<(u32, bool, Instant, bool)>,
     away: bool,
+    own_emevd_boss: bool,
     now: Instant,
 ) -> (Vec<(u32, bool, Instant, bool)>, Vec<(u32, bool, Instant, bool)>) {
-    pre.into_iter()
-        .partition(|&(_, _, t, learned)| !away || now.duration_since(t) >= if learned { PRE_HOLD_LEARNED } else { PRE_HOLD })
+    pre.into_iter().partition(|&(fid, _, t, learned)| {
+        let hold = away || (!own_emevd_boss && (learned || is_boss_arena_flag(fid)));
+        !hold || now.duration_since(t) >= if learned { PRE_HOLD_LEARNED } else { PRE_HOLD }
+    })
 }
 
 /// A peer's cutscene: the waiting flags get `dt` younger (their start moves forward), so the
@@ -373,6 +390,8 @@ pub struct Ctx {
     pub connected: bool,
     pub here: Option<i32>,
     pub pos: Option<[f32; 3]>,
+    /// True when Sekiro's own EMEVD has started a boss gauge in our world (never synthetic).
+    pub own_emevd_boss: bool,
     /// Every peer, in id order: one gate each.
     pub peers: Vec<PeerCtx>,
 }
@@ -403,7 +422,7 @@ fn tick_peer(
         let entity = pg.fight.map_or(0, |f| f.entity);
         let mut back = Vec::new();
         for &(t, fid, before, value) in &pg.recent {
-            if now.duration_since(t) <= START_WINDOW && before != value && world::get_flag(fm, fid) == value {
+            if should_revert_recent(now.duration_since(t), before, value, fid, world::get_flag(fm, fid)) {
                 back.push((fid, before, value));
             }
         }
@@ -443,28 +462,25 @@ fn tick_peer(
             stats[1] += pg.held.len() as u32;
             pg.held.clear();
             pg.fight = None;
-        } else if !pg.away && !pg.held.is_empty() {
-            let n = pg.held.len();
-            apply.append(&mut pg.held);
-            stats[0] += n as u32;
+        } else if !pg.away && !pg.entered_logged {
+            pg.entered_logged = true;
             log::line(&format!(
-                "bossgate: peer {}'s boss {}: we came within {NEAR_M} m of its fight: {n} held flags applied",
+                "bossgate: peer {}'s boss {}: we are near its fight ({} held flags stay held until fight ends)",
                 id.slot(),
-                f.entity
+                f.entity,
+                pg.held.len()
             ));
-            if !pg.entered_logged {
-                pg.entered_logged = true;
-                *notice = Some("Joining your friend's boss fight".to_owned());
-            }
+            *notice = Some("Joining your friend's boss fight".to_owned());
         }
     }
-    // Waiting flags without a fight: in after their delay (at once when near).
+    // Waiting flags without a fight: in after their delay (or at once for ordinary nearby non-arena flags).
     if pg.fight.is_none() && !pg.pre.is_empty() {
         let away = pg.away;
-        let (due, keep) = split_pre(std::mem::take(&mut pg.pre), away, now);
+        let own_emevd_boss = pg.own_emevd_boss;
+        let (due, keep) = split_pre(std::mem::take(&mut pg.pre), away, own_emevd_boss, now);
         pg.pre = keep;
         for (fid, on, ..) in due {
-            if away {
+            if away || !own_emevd_boss {
                 pg.recent.push_back((now, fid, world::get_flag(fm, fid), on));
             }
             apply.push((fid, on));
@@ -516,6 +532,7 @@ pub fn tick(ctx: Ctx, w: &mut World) {
             }
             let near = p.at.zip(ctx.pos).is_some_and(|((block, fp), q)| ctx.here == Some(block) && game::distance(fp, q) <= NEAR_M);
             pg.away = !near;
+            pg.own_emevd_boss = ctx.own_emevd_boss;
             pg.ready = true;
         }
         // Flags can only be read and written in the real world (not loading, no Remnant).
@@ -581,6 +598,12 @@ pub fn stats() -> String {
     .unwrap_or_default()
 }
 
+/// Pure predicate: should a recently written peer flag be switched back when a boss
+/// fight starts? Never revert explicit boss phase-transition flags (`ENCOUNTERS.phase_flags`).
+fn should_revert_recent(elapsed: Duration, before: bool, value: bool, fid: u32, current: bool) -> bool {
+    elapsed <= START_WINDOW && before != value && !crate::bosses::is_phase_flag(fid) && current == value
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,27 +621,48 @@ mod tests {
         assert!(!gated_kind(0));
     }
 
-    /// Per fight (P4): peer 2 fights far away, peer 3 stands next to us. Peer 2's flags are
-    /// held in its fight, peer 3's apply at once; peer 1 is not ready yet (no gate frame).
+    /// Per fight (P4): peer 2 fights without us, peer 3 stands next to us during our own
+    /// EMEVD fight; peer 1 is not ready yet (no gate frame).
     #[test]
     fn each_peer_has_its_own_gate() {
         let now = Instant::now();
         let mut far = PeerGate { ready: true, away: true, fight: Some(Fight { entity: 1110800, since: now }), ..PeerGate::default() };
-        let mut near = PeerGate { ready: true, away: false, ..PeerGate::default() };
+        let mut near_no_emevd = PeerGate { ready: true, away: false, own_emevd_boss: false, fight: Some(Fight { entity: 1110800, since: now }), ..PeerGate::default() };
+        let mut near_own_emevd = PeerGate { ready: true, away: false, own_emevd_boss: true, ..PeerGate::default() };
         let mut new = PeerGate::default();
         assert_eq!(gate_flag(&mut far, false, 11_105_800, true, now), (true, true));
         assert_eq!(far.held, vec![(11_105_800, true)]);
-        assert_eq!(gate_flag(&mut near, false, 11_105_800, true, now), (false, false));
+        // Near a fighting peer without our own EMEVD fight active: still held so fog walls stay passable.
+        assert_eq!(gate_flag(&mut near_no_emevd, false, 11_105_800, true, now), (true, true));
+        assert_eq!(near_no_emevd.held, vec![(11_105_800, true)]);
+        assert_eq!(gate_flag(&mut near_own_emevd, false, 11_105_800, true, now), (false, false));
         assert_eq!(gate_flag(&mut new, false, 11_105_800, true, now), (false, false));
         // Away from a peer without a fight: a short wait (learned start flags: long).
         let mut idle = PeerGate { ready: true, away: true, ..PeerGate::default() };
         assert_eq!(gate_flag(&mut idle, true, 11_105_801, true, now), (true, false));
         assert_eq!(idle.pre.len(), 1);
         assert!(idle.pre[0].3, "learned");
-        // Coming near drops what waited for that flag: the newer value wins.
+        // Coming near only drops non-arena / non-learned flags when not in an active fight.
         idle.away = false;
-        assert_eq!(gate_flag(&mut idle, false, 11_105_801, false, now), (false, false));
-        assert!(idle.pre.is_empty());
+        assert_eq!(gate_flag(&mut idle, false, 11_105_101, false, now), (false, false));
+        assert_eq!(gate_flag(&mut idle, false, 11_105_801, true, now), (true, false));
+        assert_eq!(idle.pre.len(), 1);
+    }
+
+    #[test]
+    fn boss_arena_flags_are_pre_held_near_when_own_emevd_inactive() {
+        assert!(is_boss_arena_flag(11_105_800));
+        assert!(is_boss_arena_flag(11_705_834));
+        assert!(!is_boss_arena_flag(11_105_100));
+        assert!(!is_boss_arena_flag(9301));
+        assert!(!is_boss_arena_flag(11_005_812)); // phase transition flag
+
+        let now = Instant::now();
+        let (due, keep) = split_pre(vec![(11_705_834, true, now, false), (11_105_100, true, now, false)], false, false, now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, 11_105_100);
+        assert_eq!(keep.len(), 1);
+        assert_eq!(keep[0].0, 11_705_834);
     }
 
 
@@ -633,7 +677,7 @@ mod tests {
         // 2 s away from the cutscene first: the 4 s flag is half way, the 90 s one nowhere.
         for _ in 0..20 {
             now += frame;
-            let (due, keep) = split_pre(std::mem::take(&mut pre), true, now);
+            let (due, keep) = split_pre(std::mem::take(&mut pre), true, false, now);
             assert!(due.is_empty());
             pre = keep;
         }
@@ -641,7 +685,7 @@ mod tests {
         for _ in 0..3000 {
             now += frame;
             freeze_pre(&mut pre, frame);
-            let (due, keep) = split_pre(std::mem::take(&mut pre), true, now);
+            let (due, keep) = split_pre(std::mem::take(&mut pre), true, false, now);
             assert!(due.is_empty(), "frozen");
             pre = keep;
         }
@@ -651,7 +695,7 @@ mod tests {
         let end = now;
         for _ in 0..2000 {
             now += frame;
-            let (due, keep) = split_pre(std::mem::take(&mut pre), true, now);
+            let (due, keep) = split_pre(std::mem::take(&mut pre), true, false, now);
             for e in due {
                 let after = now.duration_since(end);
                 if e.3 {
@@ -666,8 +710,8 @@ mod tests {
         let learned = learned_due_after.expect("learned flag due");
         assert!(short >= Duration::from_millis(1_900) && short <= Duration::from_millis(2_100), "{short:?}");
         assert!(learned >= Duration::from_millis(87_900) && learned <= Duration::from_millis(88_100), "{learned:?}");
-        // Near the peer everything is due at once, cutscene or not.
-        let (due, keep) = split_pre(vec![(1, true, now, true)], false, now);
+        // Near the peer with own EMEVD fight active, everything is due at once.
+        let (due, keep) = split_pre(vec![(1, true, now, true)], false, true, now);
         assert_eq!((due.len(), keep.len()), (1, 0));
     }
     #[test]
@@ -678,5 +722,13 @@ mod tests {
         assert_eq!(l.get(&1500800), Some(&vec![71100500]));
         assert_eq!(l.len(), 2);
         assert_eq!(parse_learned(&format_learned(&l)), l);
+    }
+
+    #[test]
+    fn phase_flags_are_never_reverted_at_fight_start() {
+        assert!(!should_revert_recent(Duration::from_secs(1), false, true, 11005812, true));
+        assert!(!should_revert_recent(Duration::from_secs(1), false, true, 9311, true));
+        assert!(should_revert_recent(Duration::from_secs(1), false, true, 11_105_800, true));
+        assert!(!should_revert_recent(START_WINDOW + Duration::from_secs(1), false, true, 11_105_800, true));
     }
 }

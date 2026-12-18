@@ -439,6 +439,10 @@ fn capture(data: usize, size: usize) {
     // Only our player's bullets: enemy bullets exist on both machines anyway.
     let mine: Vec<&[u8]> = blob.chunks_exact(REC).filter(|r| r[REC_OWNER..REC_OWNER + 4] == own.to_le_bytes()).collect();
     C.foreign_skipped.fetch_add((n - mine.len()) as u32, Ordering::Relaxed);
+    for r in &mine {
+        let bullet_id = i32::from_le_bytes(r[REC_BULLET_ID..REC_BULLET_ID + 4].try_into().unwrap_or([0xFF; 4]));
+        crate::pvp::note_local_firecracker(bullet_id);
+    }
     if mine.is_empty() {
         return;
     }
@@ -536,12 +540,38 @@ fn serve(ptype: u32, buf: usize, cap: usize) -> i32 {
             C.no_remote.fetch_add(((msg.len() - 1) / REC) as u32, Ordering::Relaxed);
             continue;
         };
+        if !filter_records(&mut msg, crate::pvp::is_mutual_with_slot(from.slot())) {
+            continue;
+        }
         rewrite_records(&mut msg, owner);
         unsafe { std::ptr::copy_nonoverlapping(msg.as_ptr(), buf as *mut u8, msg.len()) };
         C.served.fetch_add(((msg.len() - 1) / REC) as u32, Ordering::Relaxed);
         return msg.len() as i32;
     }
     0
+}
+
+/// Drops Shinobi Firecracker bullets (`710000..=710399`) from incoming bullet sync packets when
+/// `drop_firecrackers` is true (mutual PvP active), keeping them excluded from PvP while still
+/// allowing enemy/boss hits in normal co-op. Returns `false` if no records remain.
+fn filter_records(msg: &mut Vec<u8>, drop_firecrackers: bool) -> bool {
+    if !drop_firecrackers {
+        return msg.len() > 1;
+    }
+    let mut kept = Vec::with_capacity(msg.len());
+    kept.push(0u8);
+    let mut count = 0u8;
+    for r in msg[1..].chunks_exact(REC) {
+        let bullet_id = i32::from_le_bytes(r[REC_BULLET_ID..REC_BULLET_ID + 4].try_into().unwrap_or([0xFF; 4]));
+        if crate::pvp::is_firecracker_bullet(bullet_id) {
+            continue;
+        }
+        kept.extend_from_slice(r);
+        count = count.saturating_add(1);
+    }
+    kept[0] = count;
+    *msg = kept;
+    count > 0
 }
 
 /// `u8 n, n records`: every record's owner becomes `owner` and its target is cleared
@@ -663,5 +693,41 @@ mod tests {
     fn damage_table_entries_are_remote_attacker_column() {
         // [victim][attacker], u32: victim 5 (enemy owned here) x attacker 2 (remote) = byte 148.
         assert_eq!((5 * DMG_COLS + ATTACKER_REMOTE) * 4, 148);
+    }
+
+    #[test]
+    fn filter_records_drops_firecrackers_only_in_mutual_pvp() {
+        let make_msg = |ids: &[i32]| -> Vec<u8> {
+            let mut m = vec![ids.len() as u8];
+            for &id in ids {
+                let mut r = vec![0u8; REC];
+                r[REC_BULLET_ID..REC_BULLET_ID + 4].copy_from_slice(&id.to_le_bytes());
+                m.extend_from_slice(&r);
+            }
+            m
+        };
+        let bullet_at = |m: &[u8], i: usize| -> i32 {
+            let off = 1 + i * REC + REC_BULLET_ID;
+            i32::from_le_bytes(m[off..off + 4].try_into().unwrap())
+        };
+
+        // Firecrackers alone -> emptied when drop_firecrackers is true.
+        let mut fc_only = make_msg(&[710003, 710013]);
+        assert!(!filter_records(&mut fc_only, true));
+        assert_eq!(fc_only[0], 0);
+
+        // Firecracker + non-firecracker (e.g. Gouging Top Shuriken) -> non-firecracker survives.
+        let mut mixed = make_msg(&[710003, 700000, 710313]);
+        assert!(filter_records(&mut mixed, true));
+        assert_eq!(mixed[0], 1);
+        assert_eq!(mixed.len(), 1 + REC);
+        assert_eq!(bullet_at(&mixed, 0), 700000);
+
+        // Mutual PvP off -> firecrackers preserved intact.
+        let mut normal = make_msg(&[710003, 700000]);
+        assert!(filter_records(&mut normal, false));
+        assert_eq!(normal[0], 2);
+        assert_eq!(bullet_at(&normal, 0), 710003);
+        assert_eq!(bullet_at(&normal, 1), 700000);
     }
 }

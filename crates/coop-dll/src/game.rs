@@ -318,8 +318,14 @@ const MENU_MAN_RVA: usize = 0x3D67408;
 const MENU_BOSS_SLOTS: usize = 0x2E10;
 const MENU_BOSS_SLOT_SIZE: usize = 0xA8;
 const MENU_BOSS_SLOT_COUNT: usize = 3;
+const EVENT_MAN_RVA: usize = 0x3D55600;
+const SET_BOSS_GAUGE_RVA: usize = 0x67C7C0;
+const CLEAR_BOSS_GAUGE_RVA: usize = 0x8C3A20;
+const CHR_NPC_PARAM_SLOT: usize = 0x178;
 /// `0x8C58E0`: bit mask of the open menus, assembled from MenuMan fields.
 const MENU_MASK_RVA: usize = 0x8C58E0;
+/// GameDataMan +0x70: NG cycle clear count (`0x10B8D10` clamps to 0..7).
+const GDM_CLEAR_COUNT: usize = 0x70;
 /// GameDataMan +0xC0: entity id of the most recent boss.
 const GAME_DATA_MAN_RVA: usize = 0x3D5AAC0;
 const GDM_LAST_BOSS: usize = 0xC0;
@@ -365,16 +371,188 @@ impl BossState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BossHandleCache {
+    handle: i32,
+    chr_addr: usize,
+    entity: i32,
+    at: std::time::Instant,
+}
+
+static BOSS_HANDLE_CACHE: std::sync::Mutex<Option<BossHandleCache>> = std::sync::Mutex::new(None);
+const BOSS_CACHE_MISS_TTL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Pure cache-hit check for `boss_state()`:
+/// - If `chr_addr != 0`, requires `live_handle == Some(handle)` and `live_entity == Some(cached_entity)`.
+/// - If `chr_addr == 0` (fallback to `GDM_LAST_BOSS`), valid only within `BOSS_CACHE_MISS_TTL`.
+fn boss_cache_hit(
+    cached_handle: i32,
+    chr_addr: usize,
+    cached_entity: i32,
+    elapsed: std::time::Duration,
+    cur_handle: i32,
+    live_handle: Option<i32>,
+    live_entity: Option<i32>,
+) -> Option<i32> {
+    if cached_handle != cur_handle {
+        return None;
+    }
+    if chr_addr != 0 {
+        (live_handle == Some(cur_handle) && live_entity == Some(cached_entity)).then_some(cached_entity)
+    } else {
+        (elapsed < BOSS_CACHE_MISS_TTL).then_some(cached_entity)
+    }
+}
+
+/// Current NG cycle clear count (`0..=7`), read from `GameDataMan + 0x70`.
+pub fn ng_cycle() -> Option<u32> {
+    let gdm = read_ptr(module_base() + GAME_DATA_MAN_RVA)?;
+    let raw = read::<i32>(gdm + GDM_CLEAR_COUNT)?;
+    Some(raw.clamp(0, 7) as u32)
+}
+
+/// True when `chr` is alive (`hp > 0`), visible (`+0x1A11 & 0x08 != 0`), and updating (`+0x1F41 & 0x10 == 0`).
+pub fn chr_visually_active(chr: Chr) -> bool {
+    chr.hp().is_some_and(|h| h > 0)
+        && read::<u8>(chr.0 + 0x1A11).is_some_and(|b| (b & 0x08) != 0)
+        && read::<u8>(chr.0 + 0x1F41).is_some_and(|u| (u & 0x10) == 0)
+}
+
 /// "I am in a boss fight": any of the three gauge slots shown (§0.1).
 pub fn boss_state() -> Option<BossState> {
     let base = module_base();
     let menu = read_ptr(base + MENU_MAN_RVA)?;
-    let name_id = (0..MENU_BOSS_SLOT_COUNT).find_map(|s| {
+    let slot_hit = (0..MENU_BOSS_SLOT_COUNT).find_map(|s| {
         let slot = menu + MENU_BOSS_SLOTS + MENU_BOSS_SLOT_SIZE * s;
-        (read::<i32>(slot + 4)? != -1).then(|| read::<i32>(slot).unwrap_or(-1))
-    })?;
-    let entity = read_ptr(base + GAME_DATA_MAN_RVA).and_then(|g| read::<i32>(g + GDM_LAST_BOSS)).unwrap_or(-1);
+        let handle = read::<i32>(slot + 4)?;
+        (handle != -1).then(|| (read::<i32>(slot).unwrap_or(-1), handle))
+    });
+    let Some((name_id, handle)) = slot_hit else {
+        if let Ok(mut g) = BOSS_HANDLE_CACHE.lock() {
+            *g = None;
+        }
+        return None;
+    };
+    let now = std::time::Instant::now();
+    if let Ok(g) = BOSS_HANDLE_CACHE.lock()
+        && let Some(c) = *g
+    {
+        let (lh, le) = if c.chr_addr != 0 && c.handle == handle {
+            (read::<i32>(c.chr_addr + 0x08), Chr(c.chr_addr).entity_id())
+        } else {
+            (None, None)
+        };
+        if let Some(entity) = boss_cache_hit(c.handle, c.chr_addr, c.entity, now.duration_since(c.at), handle, lh, le) {
+            return Some(BossState { entity, name_id });
+        }
+    }
+    let found = crate::nsession::enemy_chrs()
+        .into_iter()
+        .find_map(|c| (read::<i32>(c.0 + 0x08) == Some(handle)).then(|| c.entity_id().map(|eid| (c.0, eid))).flatten());
+    let (chr_addr, entity) = match found {
+        Some((addr, eid)) => (addr, eid),
+        None => {
+            let fallback = read_ptr(base + GAME_DATA_MAN_RVA).and_then(|g| read::<i32>(g + GDM_LAST_BOSS)).unwrap_or(-1);
+            (0, fallback)
+        }
+    };
+    if let Ok(mut g) = BOSS_HANDLE_CACHE.lock() {
+        *g = Some(BossHandleCache { handle, chr_addr, entity, at: now });
+    }
     Some(BossState { entity, name_id })
+}
+
+/// True when `addr` falls inside the loaded `sekiro.exe` image (`PE SizeOfImage`).
+pub fn in_game_image(addr: usize) -> bool {
+    let base = module_base();
+    let size = read::<u32>(base + 0x3C).and_then(|nt| read::<u32>(base + nt as usize + 0x50)).unwrap_or(0) as usize;
+    addr >= base && addr < base + size
+}
+
+/// Reads an enemy `Chr`'s `NPC_PARAM_ST::name_id` (FMG text id shown on the boss gauge).
+pub fn npc_name_id(chr: Chr) -> Option<i32> {
+    let vt = read_ptr(chr.0)?;
+    let getter = read_ptr(vt + CHR_NPC_PARAM_SLOT)?;
+    if !in_game_image(getter) {
+        return None;
+    }
+    let get: extern "C" fn(usize) -> usize = unsafe { std::mem::transmute(getter) };
+    let param_ref = get(chr.0);
+    let row = read_ptr(param_ref + 8).filter(|&r| r != 0)?;
+    let mut val = MaybeUninit::<sekiro::param::NPC_PARAM_ST>::uninit();
+    // SAFETY: MaybeUninit<NPC_PARAM_ST> is valid for byte initialization; read_bytes copies exact struct size via ReadProcessMemory.
+    let buf = unsafe { std::slice::from_raw_parts_mut(val.as_mut_ptr().cast::<u8>(), size_of::<sekiro::param::NPC_PARAM_ST>()) };
+    if !read_bytes(row, buf) {
+        return None;
+    }
+    // SAFETY: read_bytes succeeded for the full size of NPC_PARAM_ST (POD param row).
+    let id = unsafe { val.assume_init_ref().name_id() };
+    (id > 0).then_some(id)
+}
+
+/// True when `entity`'s `FieldInsHandle` is currently displayed in any `MenuMan` boss gauge slot.
+pub fn boss_gauge_shown_for(entity: i32) -> bool {
+    let Some(chr) = chr_by_entity_id(entity) else {
+        return false;
+    };
+    let Some(handle) = read::<i32>(chr.0 + 0x08).filter(|&h| h != -1) else {
+        return false;
+    };
+    let Some(menu) = read_ptr(module_base() + MENU_MAN_RVA) else {
+        return false;
+    };
+    (0..MENU_BOSS_SLOT_COUNT).any(|s| read::<i32>(menu + MENU_BOSS_SLOTS + MENU_BOSS_SLOT_SIZE * s + 4) == Some(handle))
+}
+
+/// Shows the boss HUD gauge (`SetBossGaugeImpl` `0x67C7C0`) for an alive loaded `entity`.
+pub fn show_boss_gauge(entity: i32, name_id: i32) -> bool {
+    if entity <= 0 || name_id <= 0 {
+        return false;
+    }
+    let Some(chr) = chr_by_entity_id(entity) else {
+        return false;
+    };
+    if chr.hp().is_none_or(|hp| hp <= 0) {
+        return false;
+    }
+    let base = module_base();
+    let Some(ev_mgr) = read_ptr(base + EVENT_MAN_RVA) else {
+        return false;
+    };
+    let f: extern "C" fn(usize, i32, u32, i32, i32, i32, u8) = unsafe { std::mem::transmute(base + SET_BOSS_GAUGE_RVA) };
+    f(ev_mgr, entity, 0, name_id, 0, 0, 0);
+    if boss_gauge_shown_for(entity) {
+        return true;
+    }
+    // Fallback for minibosses when SetBossGaugeImpl returns early on joiner: populate a free MenuMan slot directly.
+    let Some(handle) = read::<i32>(chr.0 + 0x08).filter(|&h| h != -1) else {
+        return false;
+    };
+    let Some(menu) = read_ptr(base + MENU_MAN_RVA) else {
+        return false;
+    };
+    let slot_idx = (0..MENU_BOSS_SLOT_COUNT)
+        .find(|&s| read::<i32>(menu + MENU_BOSS_SLOTS + MENU_BOSS_SLOT_SIZE * s + 4) == Some(-1))
+        .unwrap_or(0);
+    let slot = menu + MENU_BOSS_SLOTS + MENU_BOSS_SLOT_SIZE * slot_idx;
+    if !write(slot, name_id) || !write(slot + 4, handle) {
+        return false;
+    }
+    if let Some(gdm) = read_ptr(base + GAME_DATA_MAN_RVA) {
+        let _ = write(gdm + GDM_LAST_BOSS, entity);
+    }
+    boss_gauge_shown_for(entity)
+}
+
+/// Clears all boss HUD gauge slots (`ClearBossGauge` `0x8C3A20`).
+pub fn clear_boss_gauge() -> bool {
+    let base = module_base();
+    if read_ptr(base + MENU_MAN_RVA).is_none() {
+        return false;
+    }
+    let f: extern "C" fn() = unsafe { std::mem::transmute(base + CLEAR_BOSS_GAUGE_RVA) };
+    f();
+    true
 }
 
 /// The flag bank is not the real world's (a Remnant memory is active).
@@ -632,5 +810,20 @@ mod warp_wait_tests {
         assert!(matches!(poll_for(&mut w, t0, 45_100, 49_800, false), WarpGate::Wait));
         // ... and the rest runs out after the cutscene.
         assert!(matches!(poll_for(&mut w, t0, 49_900, 52_000, false), WarpGate::GaveUp));
+    }
+
+    #[test]
+    fn boss_handle_cache_validates_live_chr_and_miss_ttl() {
+        let d0 = Duration::from_millis(50);
+        let d_exp = BOSS_CACHE_MISS_TTL + Duration::from_millis(1);
+        // Valid live chr hit
+        assert_eq!(boss_cache_hit(123, 0x1000, 1700800, d_exp, 123, Some(123), Some(1700800)), Some(1700800));
+        // Handle mismatch or stale chr entity invalidates
+        assert_eq!(boss_cache_hit(123, 0x1000, 1700800, d0, 456, Some(123), Some(1700800)), None);
+        assert_eq!(boss_cache_hit(123, 0x1000, 1700800, d0, 123, Some(999), Some(1700800)), None);
+        assert_eq!(boss_cache_hit(123, 0x1000, 1700800, d0, 123, Some(123), Some(1110800)), None);
+        // Fallback (chr_addr == 0) respects TTL
+        assert_eq!(boss_cache_hit(123, 0, 1700800, d0, 123, None, None), Some(1700800));
+        assert_eq!(boss_cache_hit(123, 0, 1700800, d_exp, 123, None, None), None);
     }
 }

@@ -59,6 +59,7 @@ const CHR_FORCE_LOCAL: usize = 0x2040;
 const CTRL_NO_MOVE: usize = 0x192;
 const MANIP_TARGET_MODE: usize = 0x420;
 const MANIP_TARGET_POS: usize = 0x430;
+const MANIP_TARGET_NETID: usize = 0x440;
 const PHYSICS_ROT: usize = 0x70;
 
 const ENEMY_VTABLE_RVA: usize = 0x2A27F28;
@@ -493,4 +494,52 @@ pub fn dormant_here(id: i32, chr: Chr) -> bool {
 pub fn set_no_move(chr: Chr, on: bool) -> bool {
     let Some(ctrl) = read_ptr(chr.0 + CHR_CTRL) else { return false };
     write(ctrl + CTRL_NO_MOVE, on as u8)
+}
+
+/// Reads `(target_mode, target_net_id)` from `WorldChrMan+0x630` behavior record for `nid`.
+pub fn read_behavior_target(nid: u16) -> Option<(i32, u16)> {
+    let e = entry(nid)?;
+    let mode = read::<i32>(e.behavior + BEH_TARGET_MODE)?;
+    let target = read::<u16>(e.behavior + BEH_TARGET)?;
+    Some((mode, target))
+}
+
+/// Rewrites a pending behavior record's `TARGET_CHR` netId (`+0x14C`) before NetAI consumes it.
+pub fn rewrite_pending_behavior_target(nid: u16, target_nid: Option<u16>) {
+    let Some(e) = entry(nid) else { return };
+    if flags(&e) & F_BEHAVIOR_PENDING == 0 {
+        return;
+    }
+    if read::<i32>(e.behavior + BEH_TARGET_MODE) != Some(TARGET_CHR) {
+        return;
+    }
+    match target_nid {
+        Some(t) => {
+            let _ = write::<i32>(e.behavior + BEH_TARGET, t as i32);
+        }
+        None => {
+            let _ = write::<i32>(e.behavior + BEH_TARGET_MODE, TARGET_NONE);
+        }
+    }
+}
+
+/// Writes a `TARGET_CHR` turn/aim target directly on `NetAIManipulator` (`+0x420` / `+0x440`).
+pub fn write_manip_target_chr(chr: Chr, target_nid: u16) -> bool {
+    let Some(m) = netai_manip(chr) else { return false };
+    if read::<i32>(m + MANIP_TARGET_MODE) == Some(TARGET_CHR)
+        && read::<u16>(m + MANIP_TARGET_NETID) == Some(target_nid)
+    {
+        return true;
+    }
+    write(m + MANIP_TARGET_MODE, TARGET_CHR) && write(m + MANIP_TARGET_NETID, target_nid)
+}
+
+/// Clears a `TARGET_CHR` turn/aim target on `NetAIManipulator` when unmapped.
+pub fn write_manip_target_none(chr: Chr) -> bool {
+    let Some(m) = netai_manip(chr) else { return false };
+    if read::<i32>(m + MANIP_TARGET_MODE) == Some(TARGET_CHR) {
+        write(m + MANIP_TARGET_MODE, TARGET_NONE)
+    } else {
+        true
+    }
 }

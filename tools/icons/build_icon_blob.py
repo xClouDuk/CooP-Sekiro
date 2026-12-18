@@ -60,13 +60,13 @@ def block_rows(dds: bytes, w: int, bx: int, by: int, bw: int, bh: int) -> bytes:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("pngs", nargs="*", default=[os.path.join(DESIGN, f"gpt-{n}.png") for n in ("bell", "charm", "thread")])
+    ap.add_argument("pngs", nargs="*", default=[os.path.join(DESIGN, f"gpt-{n}.png") for n in ("bell", "charm", "thread", "crimson-thread")])
     ap.add_argument("--ids", default=",".join(map(str, DEFAULT_IDS)))
     ap.add_argument("--out", default=OUT)
     ap.add_argument("--preview", default=r"F:\Temp\icons\preview_blob")
     args = ap.parse_args()
     ids = [int(v) for v in args.ids.split(",")]
-    assert len(args.pngs) == 3 and len(ids) == 3
+    assert len(args.pngs) == 4 and len(ids) == 4
     os.makedirs(args.preview, exist_ok=True)
 
     records = []
@@ -104,7 +104,7 @@ def main():
     with open(args.out, "wb") as f:
         f.write(blob)
     print(f"wrote {args.out} ({len(blob)} bytes, {len(records)} cells)")
-    print("items.rs icon ids: HOST_ICON = %d, JOIN_ICON = %d, LEAVE_ICON = %d" % tuple(ids))
+    print("items.rs icon ids: HOST_ICON = %d, JOIN_ICON = %d, LEAVE_ICON = %d, PVP_ICON = %d" % tuple(ids))
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@
 //! The detours only touch atomics; everything else runs in `BossRules::on_frame`
 //! on the frame task (decisions, network, logging).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -133,6 +133,28 @@ static DEFEAT_ENTITY: AtomicI32 = AtomicI32::new(0);
 static DEFEAT_BANNER: AtomicI32 = AtomicI32::new(0);
 /// `game::now_ms` of the last HandleBossDefeat, 0 = none.
 static DEFEAT_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// `game::now_ms` deadline until which combat-kill `AwardItemLot` rewards (minibosses,
+/// pre-HBD boss grants, delayed Headless Ape centipede severance) belong to `BULK_BOSS_REWARD`.
+static COMBAT_KILL_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static COMBAT_KILL_ENTITY: AtomicI32 = AtomicI32::new(0);
+const COMBAT_KILL_WINDOW_MS: u64 = 30_000;
+const CENTIPEDE_SEVER_WINDOW_MS: u64 = 90_000;
+
+/// Pure check: true while a live boss/miniboss combat-kill reward window is open.
+pub(crate) fn combat_kill_window_active(now_ms: u64, until_ms: u64) -> bool {
+    until_ms != 0 && now_ms < until_ms
+}
+
+/// Opens a bounded `AwardItemLot` collection window after a live boss/miniboss kill or
+/// Headless Ape centipede severance (`1700850` -> `90 s` for Mortal Blade Bestowal Ninjutsu).
+pub fn note_combat_kill_reward_window(entity: i32) {
+    let dur = if entity == 1700850 { CENTIPEDE_SEVER_WINDOW_MS } else { COMBAT_KILL_WINDOW_MS };
+    let target = game::now_ms().saturating_add(dur);
+    let _ = COMBAT_KILL_UNTIL_MS.fetch_max(target, Ordering::AcqRel);
+    if entity > 0 {
+        COMBAT_KILL_ENTITY.store(entity, Ordering::Release);
+    }
+}
 /// Our own `AwardItemLot` call (a friend's reward): not recorded again.
 static REWARD_APPLYING: AtomicBool = AtomicBool::new(false);
 /// Lots the game gave us since the last boss defeat: (lot, flags it set).
@@ -172,9 +194,11 @@ pub fn spectate_streaming_anchored() -> bool {
 /// An AwardItemLot this soon after a boss defeat belongs to the boss.
 const REWARD_WINDOW_MS: u64 = 15_000;
 /// The killer sends its lots this long after the defeat (the fight's awards are done).
-const REWARD_SEND_AFTER: Duration = Duration::from_secs(15);
+const REWARD_SEND_AFTER: Duration = Duration::from_secs(6);
 /// The receiver waits this long: its own events may give the items first.
-const REWARD_APPLY_AFTER: Duration = Duration::from_secs(10);
+const REWARD_APPLY_AFTER: Duration = Duration::from_secs(3);
+/// Retained boss reward payloads stay eligible for peer resend on reconnect for this long.
+const REWARD_RETRY_FOR: Duration = Duration::from_secs(120);
 /// The check that every unique good of an awarded boss lot arrived runs this long after it.
 const REWARD_VERIFY_AFTER: Duration = Duration::from_secs(4);
 const MAX_LOTS: usize = 64;
@@ -789,6 +813,7 @@ extern "C" fn defeat_detour(a: usize, b: usize, c: usize, d: usize) -> usize {
         DEFEAT_BANNER.store(d as i32, Ordering::Relaxed);
         DEFEAT_AT_MS.store(game::now_ms(), Ordering::Release);
         DEFEAT_PENDING.store(true, Ordering::Release);
+        note_combat_kill_reward_window(c as i32);
     }
     call_original(&DEFEAT_TRAMP, a, b, c, d)
 }
@@ -803,10 +828,12 @@ extern "C" fn award_detour(a: usize, b: usize, c: usize, d: usize) -> usize {
         return 0;
     }
     let at = DEFEAT_AT_MS.load(Ordering::Acquire);
-    // Also 15 s after a table boss's defeat flag turned on here (keyitems.rs): a synced 9301
-    // can start the reward event before our own HBD (bosses.rs, Gyoubu [ARV]).
-    let boss_window = (at != 0 && game::now_ms().saturating_sub(at) < REWARD_WINDOW_MS)
-        || crate::keyitems::defeat_flag_window();
+    let now_ms = game::now_ms();
+    // Also 15 s after a table boss's defeat flag turned on here (keyitems.rs), or inside a
+    // live combat-kill reward window (miniboss skills, pre-HBD boss lots, Headless Ape centipede).
+    let boss_window = (at != 0 && now_ms.saturating_sub(at) < REWARD_WINDOW_MS)
+        || crate::keyitems::defeat_flag_window()
+        || combat_kill_window_active(now_ms, COMBAT_KILL_UNTIL_MS.load(Ordering::Acquire));
     let collect = boss_window && !applying && tuning::boss_reward();
     let mark = hook::flag_ring_count();
     if !applying {
@@ -1077,6 +1104,9 @@ static BOSS_DEFEATED: Mutex<Vec<(PeerId, i32)>> = Mutex::new(Vec::new());
 /// fight we wait for (a watched peer's, or our wait's boss): with 3+ players another group's
 /// kill in the same block must not end it. No-op unless waiting.
 pub fn boss_defeated_by(id: PeerId, entity: i32) {
+    if bosses::encounter_of(entity).is_some_and(|e| e.no_arena_return) {
+        crate::cutscene::suppress_fell_for(Duration::from_secs(30));
+    }
     if spectating()
         && let Ok(mut q) = BOSS_DEFEATED.lock()
         && q.len() < 32
@@ -1510,6 +1540,199 @@ pub struct BossRules {
     /// Breadcrumb trail of the spectated companion used to keep world streaming anchored.
     stream_crumbs: std::collections::VecDeque<[f32; 3]>,
     stream_anchor: Option<[f32; 3]>,
+    gauge_restore_at: Option<Instant>,
+    gauge_sync_at: Option<Instant>,
+    restored_gauge: Option<i32>,
+    vis_check_at: Option<Instant>,
+    vis_fix_logs: u32,
+    pending_send_rewards: Vec<(Instant, i32, Vec<u8>)>,
+    reward_peer_mask: u8,
+    ape_saw_low: bool,
+    ape_recoveries: u8,
+    ape_last_recovery_at: Option<Instant>,
+    ape_rest_seen: Option<Instant>,
+    ape_idle_since: Option<Instant>,
+    ape_softlock_handled: bool,
+    boss_snaps: [Option<BossSnap>; BOSS_SNAP_SLOTS],
+    boss_pos_sent_at: Option<Instant>,
+    boss_drift_seen: HashMap<i32, Instant>,
+    boss_snap_at: HashMap<i32, Instant>,
+}
+
+/// Minimum spacing between counted Guardian Ape HP recoveries (ignores rapid 1-2 s deathblow bounces).
+const APE_RECOVERY_MIN_GAP: Duration = Duration::from_secs(8);
+
+/// Pure Guardian Ape Phase-2 loop detector: tracks spaced low->full HP recoveries (`<= 10%` then
+/// `>= 90%`) outside active deathblow throws.
+/// Recovery #1 is Phase 1 -> Phase 2; Recovery #2 can happen in the normal 2-part Phase-2 finisher;
+/// returns `true` only after 4+ spaced recoveries (>= 8 s apart), indicating a genuine infinite loop.
+pub(crate) fn ape_recovery_step(
+    hp: i32,
+    max_hp: i32,
+    elapsed_since_prev: Option<Duration>,
+    throw_active: bool,
+    saw_low: &mut bool,
+    recoveries: &mut u8,
+) -> bool {
+    if max_hp <= 0 || throw_active {
+        return false;
+    }
+    if hp <= max_hp / 10 {
+        *saw_low = true;
+        return false;
+    }
+    if *saw_low && hp >= (max_hp * 9) / 10 {
+        *saw_low = false;
+        if elapsed_since_prev.is_none_or(|d| d >= APE_RECOVERY_MIN_GAP) {
+            *recoveries = recoveries.saturating_add(1);
+            return *recoveries >= 4;
+        }
+    }
+    false
+}
+
+/// How often active boss visibility/Phase-1 stall recovery runs.
+const VIS_CHECK_EVERY: Duration = Duration::from_millis(250);
+const VIS_RANGE_M: f32 = 120.0;
+
+pub(crate) const BOSS_SNAP_SLOTS: usize = 4;
+pub(crate) const BOSS_SNAP_SLOT_BASE: usize = crate::native::PIN_SLOT_BASE - BOSS_SNAP_SLOTS;
+const BOSS_SNAP_PIN_FRAMES: u8 = 6;
+
+/// Unreliable PlayerRaw packet carrying an authoritative owner's live boss position/yaw (24 B).
+pub const PTYPE_BOSS_POS: u32 = 0x4250_0001;
+const BOSS_POS_SEND_EVERY: Duration = Duration::from_millis(250);
+const BOSS_POS_MAX_AGE: Duration = Duration::from_millis(2500);
+const BOSS_SNAP_DIST_M: f32 = 8.0;
+const BOSS_SNAP_INSTANT_DIST_M: f32 = 16.0;
+const BOSS_SNAP_VERTICAL_M: f32 = 5.0;
+const BOSS_SNAP_SUSTAINED: Duration = Duration::from_millis(400);
+const BOSS_SNAP_COOLDOWN: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy)]
+struct BossSnap {
+    entity: i32,
+    physics: usize,
+    target: [f32; 4],
+    frames_left: u8,
+}
+
+#[derive(Clone, Copy)]
+struct RemoteBossPos {
+    block: i32,
+    pos: [f32; 3],
+    yaw: f32,
+    at: Instant,
+}
+
+static REMOTE_BOSS_POS: Mutex<Option<HashMap<i32, RemoteBossPos>>> = Mutex::new(None);
+
+pub(crate) fn encode_boss_pos(entity: i32, block: i32, pos: [f32; 3], yaw: f32) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    out[0..4].copy_from_slice(&entity.to_le_bytes());
+    out[4..8].copy_from_slice(&block.to_le_bytes());
+    out[8..12].copy_from_slice(&pos[0].to_le_bytes());
+    out[12..16].copy_from_slice(&pos[1].to_le_bytes());
+    out[16..20].copy_from_slice(&pos[2].to_le_bytes());
+    out[20..24].copy_from_slice(&yaw.to_le_bytes());
+    out
+}
+
+pub(crate) fn decode_boss_pos(data: &[u8]) -> Option<(i32, i32, [f32; 3], f32)> {
+    if data.len() != 24 {
+        return None;
+    }
+    let i = |o: usize| i32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+    let f = |o: usize| f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+    let entity = i(0);
+    let block = i(4);
+    let pos = [f(8), f(12), f(16)];
+    let yaw = f(20);
+    (entity > 0 && game::sane_pos(pos) && game::sane_angle(yaw)).then_some((entity, block, pos, yaw))
+}
+
+/// Receives an authoritative owner's live boss position heartbeat (`PTYPE_BOSS_POS`).
+pub fn on_raw(_from: PeerId, ptype: u32, data: &[u8]) -> bool {
+    if ptype != PTYPE_BOSS_POS {
+        return false;
+    }
+    if let Some((entity, block, pos, yaw)) = decode_boss_pos(data)
+        && let Ok(mut g) = REMOTE_BOSS_POS.lock()
+    {
+        g.get_or_insert_with(HashMap::new)
+            .insert(entity, RemoteBossPos { block, pos, yaw, at: Instant::now() });
+    }
+    true
+}
+
+/// Clears cached remote boss positions (loading screen, title screen, session end).
+pub fn clear_remote_boss_positions() {
+    if let Ok(mut g) = REMOTE_BOSS_POS.lock()
+        && let Some(m) = g.as_mut()
+    {
+        m.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BossSnapAction {
+    None,
+    TrackDrift,
+    Snap(&'static str),
+}
+
+pub(crate) fn evaluate_boss_snap(
+    cur_pos: Option<[f32; 3]>,
+    target_pos: [f32; 3],
+    drift_for: Option<Duration>,
+    in_throw: bool,
+    on_cooldown: bool,
+) -> BossSnapAction {
+    if in_throw || on_cooldown || !game::sane_pos(target_pos) {
+        return BossSnapAction::None;
+    }
+    let Some(cur) = cur_pos.filter(|&p| game::sane_pos(p)) else {
+        return BossSnapAction::Snap("invalid/NaN position");
+    };
+    let dist = game::distance(cur, target_pos);
+    let dy = (cur[1] - target_pos[1]).abs();
+    if dist >= BOSS_SNAP_INSTANT_DIST_M {
+        return BossSnapAction::Snap("extreme position desync");
+    }
+    if dy >= BOSS_SNAP_VERTICAL_M && dist >= BOSS_SNAP_VERTICAL_M {
+        return BossSnapAction::Snap("vertical clip/fall");
+    }
+    if dist >= BOSS_SNAP_DIST_M {
+        if drift_for.is_some_and(|d| d >= BOSS_SNAP_SUSTAINED) {
+            return BossSnapAction::Snap("sustained wall/collision desync");
+        }
+        return BossSnapAction::TrackDrift;
+    }
+    BossSnapAction::None
+}
+
+/// How close (m) an active boss must be to restore a missing HUD boss gauge.
+const GAUGE_RESTORE_RANGE_M: f32 = 110.0;
+const GAUGE_RESTORE_CLEAR_M: f32 = 135.0;
+const GAUGE_RESTORE_EVERY: Duration = Duration::from_secs(1);
+const GAUGE_SYNC_EVERY: Duration = Duration::from_secs(5);
+
+/// Pure condition for restoring a missing top-left boss health gauge UI.
+pub(crate) fn should_restore_boss_gauge(
+    alive: bool,
+    has_gauge: bool,
+    loading_or_cutscene: bool,
+    boss_alive: bool,
+    boss_dist: f32,
+    active_fight: bool,
+) -> bool {
+    alive && !has_gauge && !loading_or_cutscene && boss_alive && active_fight && boss_dist <= GAUGE_RESTORE_RANGE_M
+}
+
+/// Pure condition for clearing a previously restored boss HUD gauge (handles death, phase-1
+/// transition death, victory, or leaving the arena).
+pub(crate) fn should_clear_restored_gauge(alive: bool, entity_done: bool, chr_hp: Option<i32>, dist: f32) -> bool {
+    !alive || entity_done || chr_hp.is_none_or(|h| h <= 0) || dist > GAUGE_RESTORE_CLEAR_M
 }
 
 /// An HBD / defeat flag younger than this still counts as "the encounter is defeated".
@@ -1521,13 +1744,28 @@ const MINI_NEAR_M: f32 = 25.0;
 const MINI_SCAN_EVERY: Duration = Duration::from_millis(250);
 
 /// A loaded enemy is a miniboss fight for us: alive, several lives (NpcParam deathblow
-/// count >= 2), within `MINI_NEAR_M` of us and engaged (hurt, a life gone, or the friend is
-/// at it too). Dying in such a fight spectates the friend (no boss gauge needed).
-pub fn mini_engaged(lives0: i32, hp: i32, max_hp: i32, lives: i32, d_player: f32, d_friend: Option<f32>) -> bool {
-    crate::livesync::multi_life(lives0)
+/// count >= 2) or a known single-life miniboss, within `MINI_NEAR_M` of us and engaged
+/// (hurt, a life gone, or the friend is at it too). Dying in such a fight spectates the friend.
+pub fn mini_engaged_entity(
+    entity: i32,
+    lives0: i32,
+    hp: i32,
+    max_hp: i32,
+    lives: i32,
+    d_player: f32,
+    d_friend: Option<f32>,
+) -> bool {
+    let is_mini = crate::livesync::multi_life(lives0) || bosses::is_known_single_life_miniboss(entity);
+    let lost_life = crate::livesync::multi_life(lives0) && lives < lives0;
+    is_mini
         && hp > 0
         && d_player <= MINI_NEAR_M
-        && (hp < max_hp || lives < lives0 || d_friend.is_some_and(|d| d <= MINI_NEAR_M))
+        && (hp < max_hp || lost_life || d_friend.is_some_and(|d| d <= MINI_NEAR_M))
+}
+
+#[cfg(test)]
+pub fn mini_engaged(lives0: i32, hp: i32, max_hp: i32, lives: i32, d_player: f32, d_friend: Option<f32>) -> bool {
+    mini_engaged_entity(0, lives0, hp, max_hp, lives, d_player, d_friend)
 }
 
 /// A cached near multi-life enemy older than this is not trusted at the death frame.
@@ -1619,6 +1857,434 @@ impl BossRules {
         }
     }
 
+    fn clear_boss_snaps(&mut self) {
+        for i in 0..BOSS_SNAP_SLOTS {
+            crate::hook::clear_target(BOSS_SNAP_SLOT_BASE + i);
+            self.boss_snaps[i] = None;
+        }
+        self.boss_drift_seen.clear();
+        self.boss_snap_at.clear();
+    }
+
+    fn tick_boss_snaps(&mut self) {
+        for (i, slot) in self.boss_snaps.iter_mut().enumerate() {
+            if let Some(mut s) = *slot {
+                if s.frames_left > 0 {
+                    s.frames_left -= 1;
+                    crate::hook::set_target(BOSS_SNAP_SLOT_BASE + i, s.physics, s.target);
+                    *slot = Some(s);
+                } else {
+                    crate::hook::clear_target(BOSS_SNAP_SLOT_BASE + i);
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn pin_boss_snap(&mut self, entity: i32, chr: Chr, target_pos: [f32; 3], target_yaw: f32) {
+        let _ = chr.set_position(target_pos, target_yaw);
+        if let Some(physics) = chr.physics() {
+            let w = chr.position4().map_or(1.0, |c| c[3]);
+            let w = if w.is_finite() { w } else { 1.0 };
+            let target = [target_pos[0], target_pos[1], target_pos[2], w];
+            let idx = self
+                .boss_snaps
+                .iter()
+                .position(|s| s.is_some_and(|x| x.entity == entity))
+                .or_else(|| self.boss_snaps.iter().position(Option::is_none))
+                .unwrap_or(0);
+            crate::hook::set_target(BOSS_SNAP_SLOT_BASE + idx, physics, target);
+            self.boss_snaps[idx] = Some(BossSnap { entity, physics, target, frames_left: BOSS_SNAP_PIN_FRAMES });
+        }
+        if let Some(nid) = crate::netai::net_id(chr)
+            && let Some(entry) = crate::netai::entry(nid)
+        {
+            let mut rec = [0u8; 28];
+            crate::netai::put_pos(&mut rec, 0, target_pos);
+            rec[12..16].copy_from_slice(&0.0f32.to_le_bytes());
+            rec[16..20].copy_from_slice(&target_yaw.to_le_bytes());
+            rec[20..24].copy_from_slice(&0.0f32.to_le_bytes());
+            let _ = crate::netai::write_record(entry.movement, &rec);
+            let _ = crate::netai::set_flags(&entry, crate::netai::F_MOVE_PENDING);
+        }
+    }
+
+    fn broadcast_owned_boss_positions(
+        &mut self,
+        net: &mut Option<&mut Net>,
+        world: &World,
+        here: Option<i32>,
+        alive: bool,
+        cutscene: bool,
+        now: Instant,
+    ) {
+        if !alive || cutscene || self.boss_pos_sent_at.is_some_and(|t| now.duration_since(t) < BOSS_POS_SEND_EVERY) {
+            return;
+        }
+        let Some(block) = here else { return };
+        let Some(n) = net.as_deref_mut().filter(|n| n.connected()) else { return };
+        self.boss_pos_sent_at = Some(now);
+        let native_off = crate::nsession::step_aside::enemy_sync_off();
+        let mut active: [i32; 5] = [0; 5];
+        let mut count = 0usize;
+        let mut push = |ent: i32| {
+            if ent > 0 && !active[..count].contains(&ent) && count < active.len() {
+                active[count] = ent;
+                count += 1;
+            }
+        };
+        if let Some(b) = game::boss_state() {
+            push(b.entity);
+        }
+        for (_, ent, _) in world.peer_bosses() {
+            push(ent);
+        }
+        for &ent in &active[..count] {
+            if bosses::dormant_phase_now(ent) || bosses::is_invisible_gauge_or_monkey(ent) || self.entity_done(ent, false) {
+                continue;
+            }
+            let Some(chr) = game::chr_by_entity_id(ent) else { continue };
+            if chr.hp().is_none_or(|h| h <= 0) {
+                continue;
+            }
+            let owned = if native_off {
+                crate::netai::net_id(chr).is_some_and(crate::nsession::owned_here)
+            } else {
+                n.is_host()
+            };
+            if !owned {
+                continue;
+            }
+            let Some(pos) = chr.position().filter(|&p| game::sane_pos(p)) else { continue };
+            let yaw = chr.angle().filter(|&a| game::sane_angle(a)).unwrap_or(0.0);
+            n.send_player_raw_to(crate::net::Dest::All, PTYPE_BOSS_POS, &encode_boss_pos(ent, block, pos, yaw));
+        }
+    }
+
+    fn ensure_boss_visibility(
+        &mut self,
+        world: &World,
+        player: Chr,
+        here: Option<i32>,
+        connected: bool,
+        alive: bool,
+        cutscene: bool,
+        now: Instant,
+    ) {
+        if !alive || cutscene || self.vis_check_at.is_some_and(|t| now.duration_since(t) < VIS_CHECK_EVERY) {
+            return;
+        }
+        self.vis_check_at = Some(now);
+        let my_pos = player.position();
+        let native_off = crate::nsession::step_aside::enemy_sync_off();
+        let mut active: [i32; 5] = [0; 5];
+        let mut count = 0usize;
+        let mut push = |ent: i32| {
+            if ent > 0 && !active[..count].contains(&ent) && count < active.len() {
+                active[count] = ent;
+                count += 1;
+            }
+        };
+        if let Some(b) = game::boss_state() {
+            push(b.entity);
+        }
+        for (_, ent, _) in world.peer_bosses() {
+            push(ent);
+        }
+        for &ent in &active[..count] {
+            if bosses::dormant_phase_now(ent) || self.entity_done(ent, false) {
+                continue;
+            }
+            // If a peer is already fighting Phase 2 (`ent`) while our prior phase still stands alive,
+            // finish Phase 1 locally so EMEVD enables Phase 2 cleanly.
+            if world.peer_bosses().any(|(_, e, _)| e == ent)
+                && let Some(prior) = bosses::prior_phase_of(ent)
+                && let Some(pchr) = game::chr_by_entity_id(prior)
+                && pchr.hp().is_some_and(|h| h > 0)
+            {
+                if let Some((data, _, _, _, lives)) = crate::livesync::read_data(pchr)
+                    && lives > 0
+                {
+                    let _ = crate::livesync::set_lives(data, lives, 0, "phase2 catch-up");
+                }
+                let ok = crate::posture::set_hp(pchr, 0);
+                if self.vis_fix_logs < 20 {
+                    self.vis_fix_logs += 1;
+                    log::line(&format!(
+                        "boss: peer active on Phase 2 {ent} while Phase 1 {prior} still alive: dropped prior phase to 0 HP (ok = {ok})"
+                    ));
+                }
+            }
+            let Some(chr) = game::chr_by_entity_id(ent) else { continue };
+            if chr.hp().is_none_or(|h| h <= 0) {
+                continue;
+            }
+            let nid = crate::netai::net_id(chr);
+            let remote_owned = connected && nid.is_some_and(|n| native_off && !crate::nsession::owned_here(n));
+            let mut auth: Option<([f32; 3], f32, &'static str)> = None;
+            if remote_owned && !bosses::is_invisible_gauge_or_monkey(ent) {
+                if let Ok(g) = REMOTE_BOSS_POS.lock()
+                    && let Some(r) = g.as_ref().and_then(|m| m.get(&ent))
+                    && here == Some(r.block)
+                    && now.duration_since(r.at) <= BOSS_POS_MAX_AGE
+                {
+                    auth = Some((r.pos, r.yaw, "owner heartbeat"));
+                }
+                if auth.is_none()
+                    && let Some(n) = nid
+                    && let Some(e) = crate::netai::entry(n)
+                    && (crate::netai::flags(&e) & (crate::netai::F_MOVE_PENDING | 0x100)) != 0
+                    && let Some(rec) = crate::netai::read_record(e.movement, 28)
+                    && let Some(p) = crate::netai::move_pos(&rec)
+                    && game::sane_pos(p)
+                    && p != [0.0, 0.0, 0.0]
+                {
+                    let yaw = crate::netai::move_yaw(&rec);
+                    let yaw = if game::sane_angle(yaw) { yaw } else { 0.0 };
+                    auth = Some((p, yaw, "NetAI T_MOVE"));
+                }
+                if let Some((target_pos, target_yaw, src)) = auth {
+                    if my_pos.is_some_and(|mp| game::distance(mp, target_pos) <= VIS_RANGE_M) {
+                        let in_throw = nid.is_some_and(|n| crate::nsession::recent_throw(n, 2000).is_some());
+                        let on_cooldown =
+                            self.boss_snap_at.get(&ent).is_some_and(|t| now.saturating_duration_since(*t) < BOSS_SNAP_COOLDOWN);
+                        let drift_for = self.boss_drift_seen.get(&ent).map(|t| now.saturating_duration_since(*t));
+                        match evaluate_boss_snap(chr.position(), target_pos, drift_for, in_throw, on_cooldown) {
+                            BossSnapAction::None => {
+                                self.boss_drift_seen.remove(&ent);
+                            }
+                            BossSnapAction::TrackDrift => {
+                                self.boss_drift_seen.entry(ent).or_insert(now);
+                            }
+                            BossSnapAction::Snap(why) => {
+                                self.boss_drift_seen.remove(&ent);
+                                self.boss_snap_at.insert(ent, now);
+                                let cur_pos = chr.position();
+                                let (err, dy) = match cur_pos.filter(|&p| game::sane_pos(p)) {
+                                    Some(p) => (game::distance(p, target_pos), p[1] - target_pos[1]),
+                                    None => (f32::MAX, 0.0),
+                                };
+                                self.pin_boss_snap(ent, chr, target_pos, target_yaw);
+                                if self.vis_fix_logs < 40 {
+                                    self.vis_fix_logs += 1;
+                                    log::line(&format!(
+                                        "boss: snapped desynced boss {ent} ({why}, err {err:.1} m, dy {dy:+.1} m, src {src}) from {cur_pos:?} to {target_pos:?} (active_kind={}, +0x110={:?}, +0x1A11={:#x?}, +0x1F41={:#x?})",
+                                        crate::netai::active_kind(chr),
+                                        game::read::<i32>(chr.0 + 0x110),
+                                        game::read::<u8>(chr.0 + 0x1A11),
+                                        game::read::<u8>(chr.0 + 0x1F41),
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        self.boss_drift_seen.remove(&ent);
+                    }
+                }
+            }
+            let dist_cur = my_pos
+                .zip(chr.position().filter(|&p| game::sane_pos(p)))
+                .map_or(f32::MAX, |(a, b)| game::distance(a, b));
+            let dist_auth = my_pos
+                .zip(auth.map(|(p, ..)| p))
+                .map_or(f32::MAX, |(a, b)| game::distance(a, b));
+            let effective_dist = dist_cur.min(dist_auth);
+            if effective_dist > VIS_RANGE_M {
+                continue;
+            }
+            if !bosses::is_invisible_gauge_or_monkey(ent)
+                && let Some(b) = game::read::<u8>(chr.0 + 0x1A11)
+                && (b & 0x08) == 0
+                && game::write(chr.0 + 0x1A11, b | 0x08)
+                && self.vis_fix_logs < 40
+            {
+                self.vis_fix_logs += 1;
+                log::line(&format!("boss: restored Draw bit (+0x1A11|=0x08) for visible boss {ent}"));
+            }
+            if let Some(u) = game::read::<u8>(chr.0 + 0x1F41)
+                && (u & 0x10) != 0
+                && game::write(chr.0 + 0x1F41, u & !0x10)
+                && self.vis_fix_logs < 40
+            {
+                self.vis_fix_logs += 1;
+                log::line(&format!("boss: cleared NoUpdate bit (+0x1F41&=!0x10) for boss {ent}"));
+            }
+            if game::read::<u8>(chr.0 + 0x1A10).is_some_and(|f| (f & 1) == 0)
+                && let Some(interval) = game::read::<i32>(chr.0 + 0x110)
+                && interval != 0
+                && game::write(chr.0 + 0x110, 0i32)
+                && self.vis_fix_logs < 40
+            {
+                self.vis_fix_logs += 1;
+                log::line(&format!("boss: cleared throttled update interval (+0x110 {interval} -> 0) for active boss {ent}"));
+            }
+            if !bosses::is_invisible_gauge_or_monkey(ent)
+                && let Some(f) = game::read::<u8>(chr.0 + 0x1A15)
+                && (f & 0x81) != 0
+                && game::write(chr.0 + 0x1A15, f & !0x81)
+                && self.vis_fix_logs < 40
+            {
+                self.vis_fix_logs += 1;
+                log::line(&format!("boss: cleared target-hide bits (+0x1A15 {f:#x} -> {:#x}) for active boss {ent}", f & !0x81));
+            }
+        }
+    }
+
+    fn ensure_boss_gauge(&mut self, world: &World, player: Chr, alive: bool, cutscene: bool, now: Instant) {
+        let my_pos = player.position();
+        if let Some(ent) = self.restored_gauge {
+            let chr = game::chr_by_entity_id(ent);
+            let chr_hp = chr.and_then(|c| c.hp());
+            let dist = my_pos
+                .zip(chr.and_then(|c| c.position()))
+                .map_or(f32::MAX, |(a, b)| game::distance(a, b));
+            if should_clear_restored_gauge(alive, self.entity_done(ent, true), chr_hp, dist) {
+                self.restored_gauge = None;
+                if game::boss_state().is_some_and(|b| b.entity == ent) {
+                    let _ = game::clear_boss_gauge();
+                }
+            }
+        }
+        if self.gauge_restore_at.is_some_and(|t| now.duration_since(t) < GAUGE_RESTORE_EVERY) {
+            return;
+        }
+        self.gauge_restore_at = Some(now);
+        if game::boss_state().is_some() || !alive || cutscene || spectating() {
+            return;
+        }
+        let eval_candidate = |ent: i32| -> Option<(i32, Chr, f32)> {
+            if ent <= 0 || bosses::dormant_phase_now(ent) || self.entity_done(ent, false) {
+                return None;
+            }
+            let chr = game::chr_by_entity_id(ent)?;
+            if chr.hp().is_none_or(|h| h <= 0) {
+                return None;
+            }
+            let d = my_pos.zip(chr.position()).map_or(f32::MAX, |(a, b)| game::distance(a, b));
+            Some((ent, chr, d))
+        };
+        let candidate = world
+            .peer_bosses()
+            .filter_map(|(_, e, _)| eval_candidate(e))
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .or_else(|| self.mini.filter(|&(_, t)| now.duration_since(t) < GAUGE_RECENT).and_then(|(e, _)| eval_candidate(e)))
+            .or_else(|| {
+                crate::nsession::enemy_chrs()
+                    .into_iter()
+                    .filter_map(|c| {
+                        let e = c.entity_id().filter(|&id| id > 0)?;
+                        let lives0 = crate::livesync::lives0_of(c);
+                        if !bosses::is_boss_or_miniboss_entity(e) && !crate::livesync::multi_life(lives0) {
+                            return None;
+                        }
+                        let (_, hp, max_hp, _, lives) = crate::livesync::read_data(c)?;
+                        let engaged = hp < max_hp || (crate::livesync::multi_life(lives0) && lives < lives0);
+                        engaged.then(|| eval_candidate(e)).flatten()
+                    })
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+            });
+        let Some((entity, chr, dist)) = candidate else { return };
+        if !should_restore_boss_gauge(alive, false, cutscene, true, dist, true) {
+            return;
+        }
+        let Some(name_id) = world.peer_boss_name(entity).or_else(|| game::npc_name_id(chr)) else {
+            return;
+        };
+        if game::show_boss_gauge(entity, name_id) {
+            self.restored_gauge = Some(entity);
+            log::line(&format!(
+                "boss: restored missing boss gauge for entity {entity} name {name_id} (dist {dist:.1} m)"
+            ));
+        }
+    }
+
+    fn reset_ape_tracker(&mut self) {
+        self.ape_saw_low = false;
+        self.ape_recoveries = 0;
+        self.ape_last_recovery_at = None;
+        self.ape_idle_since = None;
+        self.ape_softlock_handled = false;
+    }
+
+    /// Detects and repairs a genuine in-arena Guardian Ape (`1700800`) Phase-2 infinite-deathblow
+    /// loop (4+ spaced full-HP recoveries outside throws): logs diagnostics and clears stuck
+    /// `NoDeath`/`NoDead` bits (`0x05`) on `1700800` when owned here, without wiping world flags.
+    fn check_guardian_ape_softlock(&mut self, alive: bool, is_client: bool, now: Instant) {
+        if !alive || game::remnant() {
+            return;
+        }
+        let rest = crate::restsync::last_rest();
+        if rest != self.ape_rest_seen {
+            self.ape_rest_seen = rest;
+            if rest.is_some() {
+                self.reset_ape_tracker();
+            }
+        }
+        if self.defeat.is_some_and(|(e, _)| e == 1700800) || game::event_flag(9304) == Some(true) {
+            self.reset_ape_tracker();
+            return;
+        }
+        let ape_active = game::boss_state().is_some_and(|b| b.entity == 1700800);
+        if !ape_active {
+            let idle_since = *self.ape_idle_since.get_or_insert(now);
+            if now.duration_since(idle_since) > Duration::from_secs(30) {
+                self.reset_ape_tracker();
+            }
+            return;
+        }
+        self.ape_idle_since = None;
+        if self.ape_softlock_handled {
+            return;
+        }
+        let Some(ape) = game::chr_by_entity_id(1700800) else {
+            return;
+        };
+        let Some((data, hp, max_hp, _, _)) = crate::livesync::read_data(ape) else {
+            return;
+        };
+        let net_id = crate::netai::net_id(ape);
+        let throw_active = net_id.is_some_and(|n| crate::nsession::recent_throw(n, 6000).is_some());
+        let elapsed_since_prev = self.ape_last_recovery_at.map(|t| now.saturating_duration_since(t));
+        let prev_recoveries = self.ape_recoveries;
+        let triggered = ape_recovery_step(
+            hp,
+            max_hp,
+            elapsed_since_prev,
+            throw_active,
+            &mut self.ape_saw_low,
+            &mut self.ape_recoveries,
+        );
+        if self.ape_recoveries > prev_recoveries {
+            self.ape_last_recovery_at = Some(now);
+        }
+        if !triggered {
+            return;
+        }
+        self.ape_softlock_handled = true;
+        let flags0 = game::read::<u8>(data + 0x228);
+        let ape1_info = game::chr_by_entity_id(1700801)
+            .and_then(|c| crate::livesync::read_data(c).map(|(d1, hp1, max1, _, _)| (hp1, max1, game::read::<u8>(d1 + 0x228))));
+        log::line(&format!(
+            "boss: Guardian Ape Phase-2 loop detected (recoveries={}): 1700800 hp={hp}/{max_hp} flags={flags0:#x?} 1700801={ape1_info:?}",
+            self.ape_recoveries,
+        ));
+        if let Some(fm) = crate::world::real_world_flag_man() {
+            crate::world::log_guardian_ape_diagnostics(fm, "in-arena phase-2 loop");
+        }
+        let can_clear = !is_client || net_id.is_none_or(crate::nsession::owned_here);
+        if can_clear
+            && let Some(flags) = flags0
+            && (flags & 0x05) != 0
+        {
+            let _ = game::write(data + 0x228, flags & !0x05);
+            log::line(&format!("boss: cleared 0x05 flags on 1700800 (was {flags:#x})"));
+        }
+        notice(
+            "Guardian Ape Phase-2 loop detected — cleared stuck invulnerability bit. Rest at the Idol if he still doesn't die.".into(),
+            8,
+        );
+    }
+
     /// A warp is under way: no decisions, and no reload is held back. Our warps
     /// need a living player (`game::safe_to_warp`), so a wait here means we died
     /// during the warp's fade: the state is ended like a release (a held reload
@@ -1627,6 +2293,7 @@ impl BossRules {
     pub fn hands_off(&mut self) {
         self.cam.release("warp");
         self.clear_stream_anchor();
+        self.clear_boss_snaps();
         if hand_back("warp under way", true) {
             self.overlay = None;
             self.spec_since = None;
@@ -1648,6 +2315,8 @@ impl BossRules {
         }
         VICTORY_WARP_AT_MS.store(0, Ordering::Release);
         self.clear_stream_anchor();
+        self.clear_boss_snaps();
+        clear_remote_boss_positions();
         self.keys.on_loading();
         self.cam.release("loading");
         // A real load (or the title): a reload we still hold is not run any more.
@@ -1659,6 +2328,12 @@ impl BossRules {
         }
         self.miniboss_dead_at = None;
         self.gauge = None;
+        self.gauge_restore_at = None;
+        self.gauge_sync_at = None;
+        self.restored_gauge = None;
+        self.vis_check_at = None;
+        self.reset_ape_tracker();
+        bosses::set_peer_active_bosses(&[]);
         self.boss_while_alive = false;
         self.mini = None;
         self.mini_near = None;
@@ -1689,12 +2364,26 @@ impl BossRules {
         // A cutscene (ours or any peer's) stops the clocks that would end a wait or force a
         // reload: SPECTATE_MAX (`spec_since`) and DEAD_IDLE_MAX (`dead_idle_since`).
         let dt = self.last_frame.replace(now).map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
-        if crate::cutscene::any_in_cutscene() {
+        let cutscene = crate::cutscene::any_in_cutscene();
+        if cutscene {
             for t in [self.spec_since.as_mut(), self.dead_idle_since.as_mut()].into_iter().flatten() {
                 crate::cutscene::pause(t, dt);
             }
         }
         let connected = net.as_deref().is_some_and(Net::connected);
+        if connected {
+            let mut peer_ents = [0i32; 4];
+            let mut n = 0usize;
+            for (_, ent, _) in world.peer_bosses() {
+                if ent > 0 && n < peer_ents.len() && !peer_ents[..n].contains(&ent) {
+                    peer_ents[n] = ent;
+                    n += 1;
+                }
+            }
+            bosses::set_peer_active_bosses(&peer_ents[..n]);
+        } else {
+            bosses::set_peer_active_bosses(&[]);
+        }
         let hp = player.hp();
         let alive = hp.is_some_and(|h| h > 0);
         let dead = hp.is_some_and(|h| h <= 0);
@@ -1713,6 +2402,9 @@ impl BossRules {
                 DEFEAT_AT_MS.store(0, Ordering::Release);
             } else {
                 log::line(&format!("boss: defeated {entity} (banner {})", DEFEAT_BANNER.load(Ordering::Relaxed)));
+                if bosses::encounter_of(entity).is_some_and(|e| e.no_arena_return) {
+                    crate::cutscene::suppress_fell_for(Duration::from_secs(30));
+                }
                 // Own world (ownworld.rs): the flags of this defeat are session progress.
                 crate::ownworld::note_defeat("our boss");
                 self.defeat = Some((entity, now));
@@ -1725,54 +2417,82 @@ impl BossRules {
         // The gauge appears / goes away (SPEC §0.1, §2).
         let boss = game::boss_state();
         let gauge = boss.map(|b| (b.entity, b.name_id));
+        let synthetic_gauge = gauge.is_some_and(|(e, _)| self.restored_gauge == Some(e));
         match (self.gauge, gauge) {
             (None, Some((entity, name))) => {
-                log::line(&format!("boss: gauge on entity {entity} name {name} block {here:?}"));
-                self.arm_recording(entity, now);
-                send(&mut net, world::EV_BOSS, 1, entity);
+                if synthetic_gauge {
+                    log::line(&format!(
+                        "boss: synthetic restored gauge on entity {entity} name {name} block {here:?} (not firing EV_BOSS(1) or arm_recording)"
+                    ));
+                } else {
+                    self.restored_gauge = None;
+                    log::line(&format!("boss: gauge on entity {entity} name {name} block {here:?}"));
+                    self.arm_recording(entity, now);
+                    send(&mut net, world::EV_BOSS, 1, entity);
+                    if entity > 0 && name > 0 {
+                        send(&mut net, world::EV_BOSS_GAUGE, entity, name);
+                    }
+                }
             }
             (Some((entity, _)), None) => {
-                let fell = self.defeat_handled_at.is_some_and(|t| t.elapsed() < DEFEAT_WINDOW);
-                // Minibosses have a gauge but no HandleBossDefeat: still loaded at 0 HP =
-                // killed (not a retreat or a load), so the friend hears "fell" (bossgate.rs
-                // then applies the fight's held flags instead of dropping them).
-                let dead_here = !fell && game::chr_by_entity_id(entity).and_then(|c| c.hp()).is_some_and(|h| h <= 0);
-                // Our own death may clear the gauge: that is not the fight ending. A table
-                // boss's phase entity going away is not the kill either (bosses.rs).
-                let raw = (alive && !fell).then(|| bosses::classify(Sig::GaugeOff { entity, chr_dead_or_gone: dead_here }, &flag_on));
-                let verdict =
-                    raw.map(|v| gap_after_switch(v, self.last_switch.filter(|s| s.1 == entity).map(|s| now.duration_since(s.0))));
-                log::line(&format!(
-                    "boss: gauge off{}",
-                    if fell {
-                        " (boss fell)"
-                    } else if !alive {
-                        " (we are dead, friend not told)"
-                    } else {
-                        match verdict {
-                            Some(Verdict::MiniDefeated) => " (boss dead without HandleBossDefeat: miniboss, friend told it fell)",
-                            Some(Verdict::Defeated(_)) => " (encounter defeated flag on, friend told it fell)",
-                            Some(Verdict::PhaseEnd) => " (phase end: the fight goes on)",
-                            Some(Verdict::FightGoesOn) if raw == Some(Verdict::Retreat) => {
-                                " (boss alive, right after the phase's gauge switch: a gap, the fight goes on)"
+                if self.restored_gauge == Some(entity) {
+                    self.restored_gauge = None;
+                    log::line(&format!("boss: synthetic restored gauge cleared (entity {entity})"));
+                } else {
+                    let fell = self.defeat_handled_at.is_some_and(|t| t.elapsed() < DEFEAT_WINDOW);
+                    // Minibosses have a gauge but no HandleBossDefeat: still loaded at 0 HP =
+                    // killed (not a retreat or a load), so the friend hears "fell" (bossgate.rs
+                    // then applies the fight's held flags instead of dropping them).
+                    let dead_here = !fell && game::chr_by_entity_id(entity).and_then(|c| c.hp()).is_some_and(|h| h <= 0);
+                    // Our own death may clear the gauge: that is not the fight ending. A table
+                    // boss's phase entity going away is not the kill either (bosses.rs).
+                    let raw = (alive && !fell).then(|| bosses::classify(Sig::GaugeOff { entity, chr_dead_or_gone: dead_here }, &flag_on));
+                    let verdict =
+                        raw.map(|v| gap_after_switch(v, self.last_switch.filter(|s| s.1 == entity).map(|s| now.duration_since(s.0))));
+                    log::line(&format!(
+                        "boss: gauge off{}",
+                        if fell {
+                            " (boss fell)"
+                        } else if !alive {
+                            " (we are dead, friend not told)"
+                        } else {
+                            match verdict {
+                                Some(Verdict::MiniDefeated) => " (boss dead without HandleBossDefeat: miniboss, friend told it fell)",
+                                Some(Verdict::Defeated(_)) => " (encounter defeated flag on, friend told it fell)",
+                                Some(Verdict::PhaseEnd) => " (phase end: the fight goes on)",
+                                Some(Verdict::FightGoesOn) if raw == Some(Verdict::Retreat) => {
+                                    " (boss alive, right after the phase's gauge switch: a gap, the fight goes on)"
+                                }
+                                Some(Verdict::FightGoesOn) => " (final phase dead, HandleBossDefeat follows: the fight goes on)",
+                                _ => "",
                             }
-                            Some(Verdict::FightGoesOn) => " (final phase dead, HandleBossDefeat follows: the fight goes on)",
-                            _ => "",
                         }
+                    ));
+                    match verdict {
+                        Some(Verdict::Defeated(_) | Verdict::MiniDefeated) => {
+                            note_combat_kill_reward_window(entity);
+                            if bosses::encounter_of(entity).is_some_and(|e| e.no_arena_return) {
+                                crate::cutscene::suppress_fell_for(Duration::from_secs(30));
+                            }
+                            send(&mut net, world::EV_BOSS, 2, entity);
+                        }
+                        Some(Verdict::Retreat) => send(&mut net, world::EV_BOSS, 3, entity),
+                        // The fight is held 10 s (or until the next gauge): gauge_seen_at = now.
+                        Some(Verdict::PhaseEnd | Verdict::FightGoesOn) => self.gauge_seen_at = Some(now),
+                        _ => {}
                     }
-                ));
-                match verdict {
-                    Some(Verdict::Defeated(_) | Verdict::MiniDefeated) => send(&mut net, world::EV_BOSS, 2, entity),
-                    Some(Verdict::Retreat) => send(&mut net, world::EV_BOSS, 3, entity),
-                    // The fight is held 10 s (or until the next gauge): gauge_seen_at = now.
-                    Some(Verdict::PhaseEnd | Verdict::FightGoesOn) => self.gauge_seen_at = Some(now),
-                    _ => {}
                 }
             }
             (Some(old), Some(new)) if old != new => {
+                if self.restored_gauge == Some(old.0) && self.restored_gauge != Some(new.0) {
+                    self.restored_gauge = None;
+                }
                 let v = bosses::classify(Sig::GaugeSwitch { from: old.0, to: new.0 }, &flag_on);
                 if v == Verdict::FightGoesOn {
                     self.last_switch = Some((now, new.0));
+                }
+                if new.0 > 0 && new.1 > 0 {
+                    send(&mut net, world::EV_BOSS_GAUGE, new.0, new.1);
                 }
                 log::line(&format!(
                     "boss: gauge now entity {} name {} (was {} / {}){}",
@@ -1786,12 +2506,30 @@ impl BossRules {
             _ => {}
         }
         self.gauge = gauge;
-        if let Some((entity, _)) = gauge {
+        if let Some((entity, name)) = gauge {
             self.gauge_seen_at = Some(now);
             self.last_gauge = entity;
+            if connected
+                && entity > 0
+                && name > 0
+                && self.gauge_sync_at.is_none_or(|t| now.duration_since(t) >= GAUGE_SYNC_EVERY)
+            {
+                self.gauge_sync_at = Some(now);
+                send(&mut net, world::EV_BOSS_GAUGE, entity, name);
+            }
+        } else {
+            self.gauge_sync_at = None;
         }
         if alive {
             self.boss_while_alive = gauge.is_some();
+        }
+        self.tick_boss_snaps();
+        self.broadcast_owned_boss_positions(&mut net, world, here, alive, cutscene, now);
+        self.ensure_boss_visibility(world, player, here, connected, alive, cutscene, now);
+        self.ensure_boss_gauge(world, player, alive, cutscene, now);
+        let is_client = connected && net.as_deref().is_some_and(|n| !n.is_host());
+        if !game::remnant() {
+            self.check_guardian_ape_softlock(alive, is_client, now);
         }
 
         // A peer's fight is over for us when it has been through a load since.
@@ -1858,7 +2596,9 @@ impl BossRules {
             .or(engaged.iter().find_map(|&id| world.peer_boss(id)).map(|b| b.0))
             .or((self.last_gauge > 0 && self.gauge_seen_at.is_some_and(|t| now.duration_since(t) < GAUGE_RECENT)).then_some(self.last_gauge));
         let scripted = fight_boss.and_then(bosses::encounter_of).is_some_and(|e| e.scripted_loss);
-        let wanted_if_dead = tuning::boss_spectate() && connected && !engaged.is_empty() && !scripted && !game::remnant();
+        let pvp_death = crate::pvp::recent_pvp_hit();
+        let wanted_if_dead =
+            tuning::boss_spectate() && connected && !engaged.is_empty() && !scripted && !game::remnant() && !pvp_death;
         static DEATH_LOGGED: AtomicBool = AtomicBool::new(false);
         // v8.20: the verdict is latched on the first dead frame (the live one can drop between the
         // death and the reload); the latch is cleared when alive again and by hand_back / release.
@@ -2038,7 +2778,8 @@ impl BossRules {
         } else if SPECTATE_ANCHORED.load(Ordering::Relaxed) || !self.stream_crumbs.is_empty() {
             self.clear_stream_anchor();
         }
-        self.reward_step(&mut net, connected, in_world_for);
+        let peers_mask = peers.iter().fold(0u8, |m, p| if p.id.slot() < 8 { m | (1 << p.id.slot()) } else { m });
+        self.reward_step(&mut net, connected, peers_mask, in_world_for);
         self.keys.on_frame(&mut net, peers, connected, in_world_for);
         // Boss start gate: each peer's fight flags wait while we are far from that peer.
         crate::bossgate::tick(
@@ -2046,6 +2787,7 @@ impl BossRules {
                 connected,
                 here,
                 pos: player.position(),
+                own_emevd_boss: gauge.is_some() && !synthetic_gauge,
                 peers: peers
                     .iter()
                     .map(|p| crate::bossgate::PeerCtx {
@@ -2095,7 +2837,7 @@ impl BossRules {
             }
             let Some(entity) = chr.entity_id().filter(|&e| e > 0) else { continue };
             let lives0 = crate::livesync::lives0_of(chr);
-            if !crate::livesync::multi_life(lives0) {
+            if !crate::livesync::multi_life(lives0) && !bosses::is_known_single_life_miniboss(entity) {
                 continue;
             }
             let Some((_, hp, max_hp, _, lives)) = crate::livesync::read_data(chr) else { continue };
@@ -2103,7 +2845,7 @@ impl BossRules {
                 near = Some((entity, d, lives0, hp, max_hp, now));
             }
             let d_friend = others.iter().map(|&q| game::distance(pos, q)).reduce(f32::min);
-            if mini_engaged(lives0, hp, max_hp, lives, d, d_friend) && best.is_none_or(|b| d < b.0) {
+            if mini_engaged_entity(entity, lives0, hp, max_hp, lives, d, d_friend) && best.is_none_or(|b| d < b.0) {
                 best = Some((d, entity, lives));
             }
         }
@@ -2716,23 +3458,50 @@ impl BossRules {
     }
 
     /// Sends our boss lots to the friend; applies the ones that arrived (SPEC §4.2).
-    fn reward_step(&mut self, net: &mut Option<&mut Net>, connected: bool, in_world_for: Duration) {
+    fn reward_step(&mut self, net: &mut Option<&mut Net>, connected: bool, peers_mask: u8, in_world_for: Duration) {
+        self.pending_send_rewards.retain(|(at, ..)| at.elapsed() < REWARD_RETRY_FOR);
+        if self.defeat.is_none() && COLLECTED.lock().is_ok_and(|l| !l.is_empty()) {
+            let ent = COMBAT_KILL_ENTITY.load(Ordering::Acquire);
+            let boss_id = if ent > 0 { ent } else if self.last_gauge > 0 { self.last_gauge } else { 1 };
+            self.defeat = Some((boss_id, Instant::now()));
+        }
         if let Some((boss, at)) = self.defeat
             && at.elapsed() >= REWARD_SEND_AFTER
         {
             self.defeat = None;
             let lots = COLLECTED.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
-            if connected && tuning::boss_reward() {
+            if tuning::boss_reward() {
                 if lots.is_empty() {
                     log::line(&format!("reward: no lots collected for boss {boss}"));
-                } else if let Some(n) = net.as_deref_mut() {
-                    let ok = n.send_bulk(world::BULK_BOSS_REWARD, &encode_reward(boss, &lots));
-                    log::line(&format!("reward: sent {} lots for boss {boss} (ok = {ok})", lots.len()));
-                    for (lot, _) in &lots {
-                        crate::audit::reward_sent(crate::audit::Pipe::BossReward, crate::audit::key2(boss, *lot), *lot);
+                } else {
+                    let payload = encode_reward(boss, &lots);
+                    if connected && let Some(n) = net.as_deref_mut() {
+                        let ok = n.send_bulk(world::BULK_BOSS_REWARD, &payload);
+                        log::line(&format!("reward: sent {} lots for boss {boss} (ok = {ok})", lots.len()));
+                        for (lot, _) in &lots {
+                            crate::audit::reward_sent(crate::audit::Pipe::BossReward, crate::audit::key2(boss, *lot), *lot);
+                        }
+                    } else {
+                        log::line(&format!("reward: retained {} lots for boss {boss} for resend on peer connect", lots.len()));
                     }
+                    self.pending_send_rewards.push((Instant::now(), boss, payload));
                 }
             }
+        }
+        if !connected {
+            self.reward_peer_mask = 0;
+        } else {
+            if newly_connected_peers(self.reward_peer_mask, peers_mask)
+                && !self.pending_send_rewards.is_empty()
+                && tuning::boss_reward()
+                && let Some(n) = net.as_deref_mut()
+            {
+                for (_, boss, payload) in &self.pending_send_rewards {
+                    let ok = n.send_bulk(world::BULK_BOSS_REWARD, payload);
+                    log::line(&format!("reward: resent recent boss {boss} lots on peer connect/reconnect (ok = {ok})"));
+                }
+            }
+            self.reward_peer_mask = peers_mask;
         }
 
         if let Some(n) = net.as_deref_mut() {
@@ -2894,7 +3663,11 @@ impl BossRules {
                     self.flag_hist.push_back((now, id, on));
                     // A table boss's own defeat flag (synced from the friend or ours) is a
                     // defeat even before our HBD (bosses.rs).
+                    if on && id == 9314 {
+                        note_combat_kill_reward_window(1700850);
+                    }
                     if on && let Verdict::Defeated(e) = bosses::classify(Sig::FlagOn(id), &|_| false) {
+                        note_combat_kill_reward_window(e);
                         let name = bosses::encounter_of(e).map_or("?", |x| x.name);
                         log::line(&format!("boss: defeat flag {id} on ({name}, entity {e})"));
                         self.flag_defeat = Some((e, now));
@@ -3328,4 +4101,142 @@ mod tests {
         // Beyond 45 m with no valid trailing crumb: falls back to peer_pos.
         assert_eq!(choose_stream_anchor(me, peer, &[[10.0, 0.0, 0.0]]), Some(peer));
     }
+
+    #[test]
+    fn restore_boss_gauge_requires_active_nearby_fight_without_gauge() {
+        assert!(should_restore_boss_gauge(true, false, false, true, 25.0, true));
+        assert!(!should_restore_boss_gauge(false, false, false, true, 25.0, true));
+        assert!(!should_restore_boss_gauge(true, true, false, true, 25.0, true));
+        assert!(!should_restore_boss_gauge(true, false, true, true, 25.0, true));
+        assert!(!should_restore_boss_gauge(true, false, false, false, 25.0, true));
+        assert!(!should_restore_boss_gauge(true, false, false, true, 120.0, true));
+        assert!(!should_restore_boss_gauge(true, false, false, true, 25.0, false));
+    }
+
+    #[test]
+    fn restored_gauge_clears_on_phase_death_victory_or_leave() {
+        assert!(!should_clear_restored_gauge(true, false, Some(500), 25.0));
+        assert!(should_clear_restored_gauge(false, false, Some(500), 25.0));
+        assert!(should_clear_restored_gauge(true, true, Some(500), 25.0));
+        assert!(should_clear_restored_gauge(true, false, Some(0), 25.0));
+        assert!(should_clear_restored_gauge(true, false, None, 25.0));
+        assert!(should_clear_restored_gauge(true, false, Some(500), 145.0));
+    }
+
+    #[test]
+    fn reward_timings_and_reconnect_retry_work() {
+        assert_eq!(REWARD_SEND_AFTER, Duration::from_secs(6));
+        assert_eq!(REWARD_APPLY_AFTER, Duration::from_secs(3));
+        assert!(newly_connected_peers(0, 0b10));
+        assert!(newly_connected_peers(0b01, 0b11));
+        assert!(!newly_connected_peers(0b11, 0b11));
+        assert!(!newly_connected_peers(0b11, 0b01));
+    }
+
+    #[test]
+    fn single_life_miniboss_spectate_and_combat_kill_window() {
+        // Untouched Blazing Bull (`1110440`, lives0=1, DATA_LIVES=0): not engaged until damaged or peer near.
+        assert!(!mini_engaged_entity(1110440, 1, 1000, 1000, 0, 10.0, None));
+        assert!(mini_engaged_entity(1110440, 1, 900, 1000, 0, 10.0, None));
+        assert!(mini_engaged_entity(1110440, 1, 1000, 1000, 0, 10.0, Some(15.0)));
+        assert!(!mini_engaged_entity(1100100, 1, 500, 1000, 0, 10.0, Some(5.0)));
+
+        assert!(!combat_kill_window_active(10_000, 0));
+        assert!(combat_kill_window_active(10_000, 40_000));
+        assert!(!combat_kill_window_active(40_000, 40_000));
+    }
+
+    #[test]
+    fn guardian_ape_recovery_step_ignores_p1_and_finisher_and_triggers_on_loop() {
+        let mut saw_low = false;
+        let mut recoveries = 0u8;
+        let spaced = Some(Duration::from_secs(10));
+        let rapid = Some(Duration::from_secs(2));
+        // Normal P1 fight -> P1 fake death -> P2 wakeup (recovery #1) does NOT trigger.
+        assert!(!ape_recovery_step(7744, 7744, None, false, &mut saw_low, &mut recoveries));
+        assert!(!ape_recovery_step(0, 7744, None, false, &mut saw_low, &mut recoveries));
+        assert!(!ape_recovery_step(7744, 7744, None, false, &mut saw_low, &mut recoveries));
+        assert_eq!(recoveries, 1);
+
+        // Active deathblow throw suppresses low/recovery detection.
+        assert!(!ape_recovery_step(1, 7744, spaced, true, &mut saw_low, &mut recoveries));
+        assert!(!saw_low);
+
+        // Rapid 2-second bounce (normal 2-part Phase-2 finisher) is ignored and does not increment.
+        assert!(!ape_recovery_step(1, 7744, rapid, false, &mut saw_low, &mut recoveries));
+        assert!(!ape_recovery_step(7744, 7744, rapid, false, &mut saw_low, &mut recoveries));
+        assert_eq!(recoveries, 1);
+
+        // Recovery #2 and #3 spaced >= 8 s still do not trigger.
+        assert!(!ape_recovery_step(100, 7744, spaced, false, &mut saw_low, &mut recoveries));
+        assert!(!ape_recovery_step(7744, 7744, spaced, false, &mut saw_low, &mut recoveries));
+        assert_eq!(recoveries, 2);
+        assert!(!ape_recovery_step(100, 7744, spaced, false, &mut saw_low, &mut recoveries));
+        assert!(!ape_recovery_step(7744, 7744, spaced, false, &mut saw_low, &mut recoveries));
+        assert_eq!(recoveries, 3);
+
+        // Recovery #4 spaced >= 8 s indicates a genuine loop and triggers.
+        assert!(!ape_recovery_step(100, 7744, spaced, false, &mut saw_low, &mut recoveries));
+        assert!(ape_recovery_step(7744, 7744, spaced, false, &mut saw_low, &mut recoveries));
+        assert_eq!(recoveries, 4);
+    }
+
+    #[test]
+    fn boss_pos_encode_decode_round_trip_and_rejects_bad_data() {
+        let pkt = encode_boss_pos(1110850, 11100, [10.5, 54.1, 235.25], -1.25);
+        let decoded = decode_boss_pos(&pkt).expect("valid boss pos packet");
+        assert_eq!(decoded.0, 1110850);
+        assert_eq!(decoded.1, 11100);
+        assert_eq!(decoded.2, [10.5, 54.1, 235.25]);
+        assert!((decoded.3 + 1.25).abs() < 1e-6);
+
+        assert_eq!(decode_boss_pos(&pkt[..23]), None);
+        assert_eq!(decode_boss_pos(&encode_boss_pos(0, 11100, [0.0, 0.0, 0.0], 0.0)), None);
+        assert_eq!(decode_boss_pos(&encode_boss_pos(1110850, 11100, [f32::NAN, 0.0, 0.0], 0.0)), None);
+        assert_eq!(decode_boss_pos(&encode_boss_pos(1110850, 11100, [200_000.0, 0.0, 0.0], 0.0)), None);
+        assert_eq!(decode_boss_pos(&encode_boss_pos(1110850, 11100, [0.0, 0.0, 0.0], 10.0)), None);
+    }
+
+    #[test]
+    fn evaluate_boss_snap_triggers_on_clip_fall_nan_and_sustained_drift() {
+        let target = [0.0, 50.0, 0.0];
+        // Normal combat offset (< 8 m): no snap.
+        assert_eq!(evaluate_boss_snap(Some([5.0, 50.0, 0.0]), target, None, false, false), BossSnapAction::None);
+        // 8..16 m flat drift: track first, snap after BOSS_SNAP_SUSTAINED.
+        assert_eq!(evaluate_boss_snap(Some([10.0, 50.0, 0.0]), target, None, false, false), BossSnapAction::TrackDrift);
+        assert_eq!(
+            evaluate_boss_snap(Some([10.0, 50.0, 0.0]), target, Some(BOSS_SNAP_SUSTAINED), false, false),
+            BossSnapAction::Snap("sustained wall/collision desync")
+        );
+        // Vertical fall/clip >= 5 m: immediate snap.
+        assert_eq!(
+            evaluate_boss_snap(Some([0.0, 44.0, 0.0]), target, None, false, false),
+            BossSnapAction::Snap("vertical clip/fall")
+        );
+        // Extreme >= 16 m desync: immediate snap.
+        assert_eq!(
+            evaluate_boss_snap(Some([18.0, 50.0, 0.0]), target, None, false, false),
+            BossSnapAction::Snap("extreme position desync")
+        );
+        // Invalid/NaN/None position: immediate snap.
+        assert_eq!(
+            evaluate_boss_snap(Some([f32::NAN, 50.0, 0.0]), target, None, false, false),
+            BossSnapAction::Snap("invalid/NaN position")
+        );
+        assert_eq!(evaluate_boss_snap(None, target, None, false, false), BossSnapAction::Snap("invalid/NaN position"));
+        // Throw / cooldown suppress snapping.
+        assert_eq!(evaluate_boss_snap(Some([20.0, 50.0, 0.0]), target, None, true, false), BossSnapAction::None);
+        assert_eq!(evaluate_boss_snap(Some([20.0, 50.0, 0.0]), target, None, false, true), BossSnapAction::None);
+    }
+
+    #[test]
+    fn boss_snap_slots_stay_below_native_pin_slots() {
+        assert!(BOSS_SNAP_SLOT_BASE > 1);
+        assert_eq!(BOSS_SNAP_SLOT_BASE + BOSS_SNAP_SLOTS, crate::native::PIN_SLOT_BASE);
+    }
+}
+
+/// Pure predicate: true when `cur_mask` contains a connected peer bit absent from `prev_mask`.
+fn newly_connected_peers(prev_mask: u8, cur_mask: u8) -> bool {
+    (cur_mask & !prev_mask) != 0
 }

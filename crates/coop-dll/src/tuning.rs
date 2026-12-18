@@ -315,6 +315,39 @@ pub static BOSS_HEALTH_SCALING: AtomicU32 = AtomicU32::new(50);
 pub static ENEMY_POSTURE_SCALING: AtomicU32 = AtomicU32::new(60);
 pub static BOSS_POSTURE_SCALING: AtomicU32 = AtomicU32::new(50);
 
+/// How bosses choose their target in co-op (`boss_aggro_type`, host decides).
+pub const BOSS_AGGRO_DEFAULT: u8 = 0;
+pub const BOSS_AGGRO_DPS: u8 = 1;
+pub const BOSS_AGGRO_CLOSEST: u8 = 2;
+pub const BOSS_AGGRO_RANDOM: u8 = 3;
+pub static BOSS_AGGRO_TYPE: AtomicU8 = AtomicU8::new(BOSS_AGGRO_DEFAULT);
+
+pub fn boss_aggro_type() -> u8 {
+    BOSS_AGGRO_TYPE.load(Ordering::Relaxed).min(BOSS_AGGRO_RANDOM)
+}
+
+pub fn boss_aggro_name(v: u8) -> &'static str {
+    match v {
+        BOSS_AGGRO_DPS => "dps",
+        BOSS_AGGRO_CLOSEST => "closest",
+        BOSS_AGGRO_RANDOM => "random",
+        _ => "default",
+    }
+}
+
+pub fn parse_boss_aggro(v: &str, warn: &mut Vec<String>) -> u8 {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "" | "default" | "0" => BOSS_AGGRO_DEFAULT,
+        "dps" | "1" => BOSS_AGGRO_DPS,
+        "closest" | "2" => BOSS_AGGRO_CLOSEST,
+        "random" | "3" => BOSS_AGGRO_RANDOM,
+        other => {
+            warn.push(format!("boss_aggro_type = {other:?} is not default/dps/closest/random, using default"));
+            BOSS_AGGRO_DEFAULT
+        }
+    }
+}
+
 /// Settings file `ingame_menu`: the 'Mod settings' panel beside the game's System menu (menu.rs, ui.rs).
 /// Read live; 0 = no panel, no message filter, the System-list stamp is ignored.
 pub static INGAME_MENU: AtomicBool = AtomicBool::new(true);

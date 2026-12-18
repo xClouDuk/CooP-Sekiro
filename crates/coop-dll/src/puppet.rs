@@ -355,11 +355,19 @@ impl Puppet {
             } else {
                 use std::sync::atomic::Ordering::Relaxed;
                 let c = |x: u16| menu::clamp_pct(x as i64);
-                let v = Values { enemy_hp: c(v.enemy_hp), enemy_posture: c(v.enemy_posture), boss_hp: c(v.boss_hp), boss_posture: c(v.boss_posture), ..v };
+                let v = Values {
+                    enemy_hp: c(v.enemy_hp),
+                    enemy_posture: c(v.enemy_posture),
+                    boss_hp: c(v.boss_hp),
+                    boss_posture: c(v.boss_posture),
+                    boss_aggro: v.boss_aggro.min(crate::tuning::BOSS_AGGRO_RANDOM),
+                    ..v
+                };
                 crate::tuning::ENEMY_HEALTH_SCALING.store(v.enemy_hp as u32, Relaxed);
                 crate::tuning::ENEMY_POSTURE_SCALING.store(v.enemy_posture as u32, Relaxed);
                 crate::tuning::BOSS_HEALTH_SCALING.store(v.boss_hp as u32, Relaxed);
                 crate::tuning::BOSS_POSTURE_SCALING.store(v.boss_posture as u32, Relaxed);
+                crate::tuning::BOSS_AGGRO_TYPE.store(v.boss_aggro, Relaxed);
                 crate::tuning::DEATH_DEBUFFS.store(v.death_debuffs, Relaxed);
                 let saved = settings::write_keys(&menu::ini_updates(v));
                 let state = match &saved {
@@ -367,8 +375,13 @@ impl Puppet {
                     Err(e) => format!("not saved ({e})"),
                 };
                 log::line(&format!(
-                    "menu: host set enemy_hp={} enemy_posture={} boss_hp={} boss_posture={} death_debuffs={} {state}",
-                    v.enemy_hp, v.enemy_posture, v.boss_hp, v.boss_posture, v.death_debuffs
+                    "menu: host set enemy_hp={} enemy_posture={} boss_hp={} boss_posture={} boss_aggro={} death_debuffs={} {state}",
+                    v.enemy_hp,
+                    v.enemy_posture,
+                    v.boss_hp,
+                    v.boss_posture,
+                    crate::tuning::boss_aggro_name(v.boss_aggro),
+                    v.death_debuffs
                 ));
                 menu::set_save_result(match saved {
                     Ok(()) => "Applied and saved to the settings file.".into(),
@@ -383,6 +396,7 @@ impl Puppet {
                 enemy_posture: c.enemy_posture,
                 boss_hp: c.boss_hp,
                 boss_posture: c.boss_posture,
+                boss_aggro: c.boss_aggro.unwrap_or(crate::tuning::BOSS_AGGRO_DEFAULT),
                 death_debuffs: c.debuffs.unwrap_or(mine.death_debuffs),
             })
         } else {
@@ -657,7 +671,7 @@ impl Puppet {
             // Solo too: a boss scaled during the session goes back to its NpcParam values.
             let loaded_bosses = chrs.into_iter().filter_map(|c| {
                 let e = c.entity_id().filter(|e| (SCAN_FIRST..=2_600_000).contains(e))?;
-                (bosses.contains(&e) || crate::scaling::npc_boss(c)).then_some((e, c))
+                (bosses.contains(&e) || crate::bosses::is_boss_or_miniboss_entity(e) || crate::scaling::npc_boss(c)).then_some((e, c))
             });
             crate::scaling::add_missing(&mut all, loaded_bosses);
             self.scaling.apply(all.into_iter(), players, cfg, &bosses);
@@ -722,6 +736,9 @@ impl Puppet {
                     here,
                     in_world_for: in_world_since.elapsed(),
                 });
+                if crate::nsession::step_aside::enemy_sync_off() {
+                    crate::nsession::sync_enemy_targets(n);
+                }
             }
             crash::breadcrumb("death sync, scaling cfg");
             death_sync(&mut self.world, &self.enemies, n, &self.peers, player, in_world_since);
@@ -891,9 +908,20 @@ impl Puppet {
         let native_chr = friend_id.and_then(|id| self.native.remote_of(id));
         // The set's native remotes as they are now (created / removed just above).
         self.refresh_peer_natives();
+        // Crimson Thread mutual PvP: sword flames, per-peer Team 19 hostility, Firecracker param hardening.
+        crate::pvp::tick(Some(player), &self.peers);
+        // Host-authoritative boss aggro mode (Default / DPS / Closest / Random), bosses only.
+        let is_host = matches!(self.net.as_ref(), Some(Some(n)) if n.is_host());
+        let effective_boss_aggro = if is_host || !connected {
+            crate::tuning::boss_aggro_type()
+        } else {
+            self.scale_remote.and_then(|c| c.boss_aggro).unwrap_or(crate::tuning::BOSS_AGGRO_DEFAULT)
+        };
+        crate::bossaggro::tick(player, &self.peers, effective_boss_aggro, game::now_ms());
         // The friend's combat art / prosthetic bullets on the native remote (artfx.rs).
         crate::artfx::tick(Some(player), &self.peers);
         // Experimental native session (nsession.rs): does nothing while native_session = 0.
+        crash::breadcrumb("nsession");
         if let Some(n) = self.net.as_ref().and_then(Option::as_ref) {
             crate::nsession::tick(&crate::nsession::Frame {
                 player,
@@ -1573,10 +1601,11 @@ fn own_scale_cfg(players: u32) -> crate::scaling::ScaleCfg {
         boss_posture: p(&crate::tuning::BOSS_POSTURE_SCALING),
         players: players.clamp(1, crate::peers::MAX_PLAYERS as u32) as u8,
         debuffs: Some(crate::tuning::DEATH_DEBUFFS.load(Relaxed)),
+        boss_aggro: Some(crate::tuning::boss_aggro_type()),
     }
 }
 
-/// The five settings the 'Mod settings' panel edits, as this machine has them now.
+/// The host-synced settings the 'Mod settings' panel edits, as this machine has them now.
 fn menu_values() -> crate::menu::Values {
     use std::sync::atomic::Ordering::Relaxed;
     let p = |a: &std::sync::atomic::AtomicU32| crate::menu::clamp_pct(a.load(Relaxed) as i64);
@@ -1585,6 +1614,7 @@ fn menu_values() -> crate::menu::Values {
         enemy_posture: p(&crate::tuning::ENEMY_POSTURE_SCALING),
         boss_hp: p(&crate::tuning::BOSS_HEALTH_SCALING),
         boss_posture: p(&crate::tuning::BOSS_POSTURE_SCALING),
+        boss_aggro: crate::tuning::boss_aggro_type(),
         death_debuffs: crate::tuning::DEATH_DEBUFFS.load(Relaxed),
     }
 }

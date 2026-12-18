@@ -92,14 +92,16 @@ const HP_POS: &[&str] = &["Above head", "Left list", "Top list"];
 const HP_CONTENT: &[&str] = &["Name and bar", "Bar only", "Bar and numbers"];
 const PAD_BTN: &[&str] = &["Back", "Start", "L3", "R3", "None"];
 const TRANSPORT: &[&str] = &["Auto (Steam / UDP)", "Steam", "Direct UDP"];
+const BOSS_AGGRO: &[&str] = &["Default", "DPS", "Closest", "Random"];
 
-static ROWS: [RowDef; 42] = [
+static ROWS: [RowDef; 43] = [
     rn(41, "transport", "Connection mode", "Auto tries Steam then UDP; Steam or Direct UDP forces one.", Choice(TRANSPORT), HostOffline, &["auto", "steam", "udp"]),
     r(42, "steam_invites", "Steam invites", "On = private Steam invite lobbies. Off = password-matched lobbies.", OnOff, HostOffline),
     r(1, "enemy_health_scaling", "Enemy health", "Extra enemy health per added player. Host sets it.", Pct, Host),
     r(2, "enemy_posture_scaling", "Enemy posture", "Extra enemy posture per added player. Host sets it.", Pct, Host),
     r(3, "boss_health_scaling", "Boss health", "Extra boss health per added player. Host sets it.", Pct, Host),
     r(4, "boss_posture_scaling", "Boss posture", "Extra boss posture per added player. Host sets it.", Pct, Host),
+    rn(43, "boss_aggro_type", "Boss aggro type", "How bosses pick their target in co-op. Host sets it.", Choice(BOSS_AGGRO), Host, &["default", "dps", "closest", "random"]),
     r(5, "death_debuffs", "Death debuff", "Each co-op death lowers max HP and posture by 10 %.", OnOff, Host),
     r(6, "share_loot", "Share loot", "Both players get drops from enemies the friend killed.", OnOff, HostOffline),
     r(7, "share_exp", "Share sen and XP", "Both players get experience and sen from kills.", OnOff, HostOffline),
@@ -427,6 +429,10 @@ mod tests {
         assert_eq!(ini_update(row("transport"), 2), ("transport", "udp".to_owned()));
         assert_eq!(ini_update(row("steam_invites"), 0), ("steam_invites", "0".to_owned()));
         assert_eq!(ini_update(row("steam_invites"), 1), ("steam_invites", "1".to_owned()));
+        assert_eq!(ini_update(row("boss_aggro_type"), 0), ("boss_aggro_type", "default".to_owned()));
+        assert_eq!(ini_update(row("boss_aggro_type"), 1), ("boss_aggro_type", "dps".to_owned()));
+        assert_eq!(ini_update(row("boss_aggro_type"), 2), ("boss_aggro_type", "closest".to_owned()));
+        assert_eq!(ini_update(row("boss_aggro_type"), 3), ("boss_aggro_type", "random".to_owned()));
     }
 
     #[test]
@@ -458,7 +464,12 @@ mod tests {
         let v = crate::menu::Values::default();
         for (k, s) in crate::menu::ini_updates(v) {
             let r = row(k);
-            let cur: i64 = s.parse().unwrap();
+            let cur: i64 = r
+                .ini_names
+                .iter()
+                .position(|&n| n == s)
+                .map(|i| i as i64)
+                .unwrap_or_else(|| s.parse().unwrap());
             assert_eq!(ini_update(r, cur), (k, s));
         }
     }

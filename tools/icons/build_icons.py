@@ -39,9 +39,9 @@ from souls import BND4, TPF, dds_info  # noqa: E402
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 DEFAULT_OUT = os.path.join(REPO, "dist", "sekiro-coop", "icons")
 # Vanilla icon ids that exist in hi+low layouts and every icon GFX but are referenced by no param
-# row (find_unused_icons.py). 251: glowing blade, 552: droplet variant, 962: scroll variant.
-DEFAULT_IDS = (251, 552, 962)
-NAMES = ("host", "join", "leave")
+# row (find_unused_icons.py). 251: glowing blade, 552: droplet variant, 962: scroll variant, 901: crimson thread.
+DEFAULT_IDS = (251, 552, 962, 901)
+NAMES = ("host", "join", "leave", "pvp")
 DDS_HEADER = 148  # "DDS " + 124-byte header + 20-byte DX10 header
 
 

@@ -193,6 +193,9 @@ static EPOCHS: AtomicU64 = AtomicU64::new(0);
 /// `auto_connect = 1` the old automatic session comes back once we are in a world.
 pub fn on_title() {
     crate::optmenu::on_title();
+    crate::pvp::on_session_end();
+    crate::bossaggro::on_session_end();
+    crate::bossrules::clear_remote_boss_positions();
     SESSION_GEN.fetch_add(1, Ordering::AcqRel);
     let was = INTENT.load(Ordering::Acquire);
     if INVITE_LOBBY.load(Ordering::Acquire) == 0 && (was == INTENT_HOST || was == INTENT_JOIN) {
@@ -1218,6 +1221,12 @@ impl Net {
         for data in crate::artfx::take_outbound(forward) {
             self.send_raw_masked(mask, crate::artfx::PTYPE, &data, now);
         }
+        // Crimson Thread PvP stance & blade flame color sync (pvp.rs).
+        if self.connected()
+            && let Some(pvp_payload) = crate::pvp::take_outbound(self.peer_count(), crate::game::now_ms())
+        {
+            self.session.send_player_raw_to(DST_ALL, crate::pvp::PTYPE_PVP, &pvp_payload, now);
+        }
         // Native session (nsession.rs): sends nothing unless native_session = 1 queued something.
         crate::nsession::pump(&mut self.session, now);
 
@@ -1490,7 +1499,11 @@ impl Net {
             Event::PlayerRaw { from, ptype, data } => {
                 let Some(id) = peer(from) else { return };
                 let epoch = self.epoch_of(from);
-                if !crate::nsession::on_raw(id, ptype, &data, epoch) && !crate::artfx::on_raw(id, ptype, &data) {
+                if !crate::nsession::on_raw(id, ptype, &data, epoch)
+                    && !crate::artfx::on_raw(id, ptype, &data)
+                    && !crate::pvp::on_raw(id, ptype, &data)
+                    && !crate::bossrules::on_raw(id, ptype, &data)
+                {
                     crate::native::push_inbound(id, ptype, data)
                 }
             }
@@ -1742,6 +1755,9 @@ impl Drop for Net {
         }
         // No session any more: stop teeing our player's packets.
         crate::native::set_forward(0);
+        crate::pvp::on_disconnected();
+        crate::bossaggro::on_session_end();
+        crate::bossrules::clear_remote_boss_positions();
         publish_link(Link::Off);
         if let Some(Ok(state)) = self.upnp.as_ref().map(|s| s.lock())
             && let UpnpState::Mapped(m) = &*state

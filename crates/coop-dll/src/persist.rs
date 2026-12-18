@@ -382,6 +382,8 @@ struct State {
     stats: Stats,
     stats_at: Option<Instant>,
     logs: u32,
+    /// True while inside a Reflection / Gauntlet of Strength (`game::remnant()`).
+    last_remnant: bool,
 }
 
 impl State {
@@ -629,12 +631,33 @@ pub struct Ctx<'a> {
     pub down_slots: u32,
 }
 
+/// Pure boundary check for entering or leaving a Reflection / Gauntlet of Strength.
+pub(crate) fn remnant_transition_reason(prev: bool, now: bool) -> Option<&'static str> {
+    match (prev, now) {
+        (false, true) => Some("entered Reflection/Gauntlet (remnant)"),
+        (true, false) => Some("left Reflection/Gauntlet (remnant)"),
+        _ => None,
+    }
+}
+
 pub fn tick(c: Ctx) {
     let Ok(mut g) = STATE.lock() else { return };
     let st = g.get_or_insert_with(State::default);
     let now = Instant::now();
     let mut notify_wipe_reload = false;
     let mut trigger_wipe_respawn = false;
+
+    let remnant_now = game::remnant();
+    if let Some(why) = remnant_transition_reason(st.last_remnant, remnant_now) {
+        st.last_remnant = remnant_now;
+        st.clear(why);
+    }
+    if remnant_now {
+        // Isolate Reflections/Gauntlets (Inner Genichiro/Father/Isshin): drain incoming
+        // real-world dead-sets / boss records without touching or persisting real-world state.
+        while c.net.take_bulk_from(BULK_PERSIST).is_some() {}
+        return;
+    }
 
     let mut reloaded_now = false;
     // A load: chr pointers and the per-load bookkeeping start over.
@@ -854,7 +877,10 @@ fn scan(st: &mut State, enemies: &Enemies, in_world_for: Duration) {
         let Some(hp) = chr.hp() else { continue };
         let prev = st.seen.get(&id).copied().filter(|p| p.chr == chr.0);
         let lives0 = prev.map_or_else(|| livesync::lives0_of(chr), |p| p.lives0);
-        let boss = prev.is_some_and(|p| p.boss) || livesync::multi_life(lives0) || gauge == Some(id);
+        let boss = prev.is_some_and(|p| p.boss)
+            || livesync::multi_life(lives0)
+            || gauge == Some(id)
+            || crate::bosses::is_boss_or_miniboss_entity(id);
         // A Puppeteer puppet fights for its owner after its deathblow: alive, never killed
         // as an earlier death (livesync.rs `puppet_plan`, Tihvert 2026-10-27).
         // v8.61: walked only where it changes anything (HP 0, or in the dead set): see
@@ -864,7 +890,7 @@ fn scan(st: &mut State, enemies: &Enemies, in_world_for: Duration) {
         st.seen.insert(id, Seen { chr: chr.0, alive, lives0, boss });
 
         if boss {
-            if settled {
+            if settled && !crate::bosses::dormant_phase_now(id) {
                 boss_step(st, chr, id, alive, lives0);
             }
             continue;
@@ -1215,5 +1241,13 @@ mod tests {
         // Unreloaded dead peer or peer actively down (`EV_DOWN(1)`) counts as dead.
         assert!(peer_currently_dead(false, Some(died), None, false));
         assert!(peer_currently_dead(true, None, Some(reloaded), true));
+    }
+
+    #[test]
+    fn remnant_boundary_triggers_clear_both_ways() {
+        assert_eq!(remnant_transition_reason(false, true), Some("entered Reflection/Gauntlet (remnant)"));
+        assert_eq!(remnant_transition_reason(true, false), Some("left Reflection/Gauntlet (remnant)"));
+        assert_eq!(remnant_transition_reason(false, false), None);
+        assert_eq!(remnant_transition_reason(true, true), None);
     }
 }
