@@ -1735,6 +1735,16 @@ pub(crate) fn should_clear_restored_gauge(alive: bool, entity_done: bool, chr_hp
     !alive || entity_done || chr_hp.is_none_or(|h| h <= 0) || dist > GAUGE_RESTORE_CLEAR_M
 }
 
+/// Only clear distance-throttled update intervals (`> 0`); never overwrite passive `-1`/`-2` states.
+pub(crate) fn should_unthrottle_boss_interval(interval: i32) -> bool {
+    interval > 0
+}
+
+/// Great Serpent (`c5010`) stays local per machine and must never receive a synthetic boss gauge.
+pub(crate) fn boss_gauge_scan_eligible(is_serpent: bool, is_boss_or_mini: bool, multi_life: bool) -> bool {
+    !is_serpent && (is_boss_or_mini || multi_life)
+}
+
 /// An HBD / defeat flag younger than this still counts as "the encounter is defeated".
 const ENCOUNTER_DONE_KEEP: Duration = Duration::from_secs(60);
 
@@ -2111,22 +2121,15 @@ impl BossRules {
             }
             if game::read::<u8>(chr.0 + 0x1A10).is_some_and(|f| (f & 1) == 0)
                 && let Some(interval) = game::read::<i32>(chr.0 + 0x110)
-                && interval != 0
+                && should_unthrottle_boss_interval(interval)
                 && game::write(chr.0 + 0x110, 0i32)
                 && self.vis_fix_logs < 40
             {
                 self.vis_fix_logs += 1;
                 log::line(&format!("boss: cleared throttled update interval (+0x110 {interval} -> 0) for active boss {ent}"));
             }
-            if !bosses::is_invisible_gauge_or_monkey(ent)
-                && let Some(f) = game::read::<u8>(chr.0 + 0x1A15)
-                && (f & 0x81) != 0
-                && game::write(chr.0 + 0x1A15, f & !0x81)
-                && self.vis_fix_logs < 40
-            {
-                self.vis_fix_logs += 1;
-                log::line(&format!("boss: cleared target-hide bits (+0x1A15 {f:#x} -> {:#x}) for active boss {ent}", f & !0x81));
-            }
+            // Note: `+0x1A15` bits `0x81` are active/targetable enable bits (`RE-ENEMY-TARGETING.md`)
+            // and must never be cleared on active bosses.
         }
     }
 
@@ -2173,8 +2176,9 @@ impl BossRules {
                     .into_iter()
                     .filter_map(|c| {
                         let e = c.entity_id().filter(|&id| id > 0)?;
+                        let is_serpent = c.character_id() == Some(crate::enemies::SERPENT_CHAR_ID);
                         let lives0 = crate::livesync::lives0_of(c);
-                        if !bosses::is_boss_or_miniboss_entity(e) && !crate::livesync::multi_life(lives0) {
+                        if !boss_gauge_scan_eligible(is_serpent, bosses::is_boss_or_miniboss_entity(e), crate::livesync::multi_life(lives0)) {
                             return None;
                         }
                         let (_, hp, max_hp, _, lives) = crate::livesync::read_data(c)?;
@@ -4233,6 +4237,25 @@ mod tests {
     fn boss_snap_slots_stay_below_native_pin_slots() {
         assert!(BOSS_SNAP_SLOT_BASE > 1);
         assert_eq!(BOSS_SNAP_SLOT_BASE + BOSS_SNAP_SLOTS, crate::native::PIN_SLOT_BASE);
+    }
+
+    #[test]
+    fn boss_interval_unthrottle_only_touches_positive_values() {
+        assert!(!should_unthrottle_boss_interval(-2));
+        assert!(!should_unthrottle_boss_interval(-1));
+        assert!(!should_unthrottle_boss_interval(0));
+        assert!(should_unthrottle_boss_interval(2));
+        assert!(should_unthrottle_boss_interval(5));
+        assert!(should_unthrottle_boss_interval(30));
+    }
+
+    #[test]
+    fn boss_gauge_scan_excludes_great_serpent() {
+        assert!(!boss_gauge_scan_eligible(true, false, true));
+        assert!(!boss_gauge_scan_eligible(true, true, true));
+        assert!(boss_gauge_scan_eligible(false, true, false));
+        assert!(boss_gauge_scan_eligible(false, false, true));
+        assert!(!boss_gauge_scan_eligible(false, false, false));
     }
 }
 

@@ -265,7 +265,13 @@ fn post(f: impl FnOnce(&mut Commands)) {
 /// so Ashina Castle invasion idols unlock and remain travelable; and added authoritative owner
 /// boss-position heartbeats + `UpdateCoords` snap/visibility/LOD recovery so clipped or desynced
 /// bosses (e.g., Great Shinobi Owl backflipping through arena walls) immediately snap back visible.
-pub const MOD_VERSION: &str = "1.4.2.3-beta";
+/// 1.4.3-beta: Fixed boss deathblow regressions (removed inverted `+0x1A15` `0x81` clear and
+/// passive-interval overwrite in `ensure_boss_visibility`); narrowed boss deathblow ownership
+/// handoff (`DB_TAKE`/`DB_YIELD`/`BOSS_FORCED`) to final finishers and client-yieldable targets
+/// instead of non-final orbs or fake-death phases; and completed Great Serpent (`c5010`)
+/// isolation (Type-5 HP guard, `T_THROW`/`T_DAMAGE`/`T_HIT2` filtering, early netId refresh, and
+/// boss-gauge exclusion).
+pub const MOD_VERSION: &str = "1.4.3-beta";
 
 const YELLOW: [f32; 4] = [1.0, 0.85, 0.3, 1.0];
 /// Nameplate: full opacity up to this distance, then slowly lighter.

@@ -1972,6 +1972,9 @@ fn route_send(t: u32, data: *const u8, size: u32, dst: Dst) -> bool {
         bump(&DROP, t);
         return true;
     }
+    if is_serpent_combat_packet(t as u8, &v, ownfill::is_serpent_net) {
+        return true;
+    }
     crate::bossaggro::on_damage_packet(t as u8, &v, crate::game::now_ms());
     evidence("tx", t as u8, &v);
     if t == T_THROW as u32 {
@@ -3201,6 +3204,7 @@ pub(crate) mod ownfill {
     static SERPENT: AtomicNetSet = AtomicNetSet::new();
     static DB_TAKE: AtomicNetSet = AtomicNetSet::new();
     static DB_YIELD: AtomicNetSet = AtomicNetSet::new();
+    static NO_DB_HANDOFF: AtomicNetSet = AtomicNetSet::new();
 
     pub fn set_spectate_yield(on: bool) {
         SPECTATE_YIELD.store(on, Ordering::Release);
@@ -3245,12 +3249,41 @@ pub(crate) mod ownfill {
         }
     }
 
+    pub fn any_serpent() -> bool {
+        SERPENT.any.load(Ordering::Acquire)
+    }
+
     pub fn is_serpent_net(n: u16) -> bool {
         SERPENT.contains(n)
     }
 
     pub fn set_serpent_net(n: u16, on: bool) {
         SERPENT.set(n, on);
+    }
+
+    pub fn blocks_db_handoff(n: u16) -> bool {
+        NO_DB_HANDOFF.contains(n)
+    }
+
+    pub fn set_no_db_handoff(n: u16, on: bool) {
+        NO_DB_HANDOFF.set(n, on);
+    }
+
+    /// Blocks deathblow-triggered `IsOwnedHere` / `BOSS_FORCED` ownership handoffs on
+    /// non-final orbs (`lives > 1`) and unresolved fake-death bosses (`1700800`), while
+    /// leaving final finishers, non-bosses, and client-yieldable targets free to hand off.
+    pub(crate) fn block_db_ownership_handoff(
+        is_boss: bool,
+        client_yieldable: bool,
+        has_fake_death: bool,
+        enc_defeated: bool,
+        lives0: i32,
+        lives: i32,
+    ) -> bool {
+        if !is_boss || client_yieldable {
+            return false;
+        }
+        (lives0 >= 2 && lives > 1) || (has_fake_death && !enc_defeated)
     }
 
     pub fn set_db_take(n: u16, on: bool) {
@@ -3274,6 +3307,7 @@ pub(crate) mod ownfill {
         SERPENT.clear();
         DB_TAKE.clear();
         DB_YIELD.clear();
+        NO_DB_HANDOFF.clear();
     }
 
     /// Pure override decision for `IsOwnedHere` (`0xA4A650`). Returns `Some(0|1)` to short-circuit
@@ -3501,6 +3535,12 @@ pub(crate) mod ownfill {
                 return;
             }
             self.at = Some(now);
+            let all_enemies = enemies();
+            for &c in &all_enemies {
+                if let Some(n) = netai::net_id(c) {
+                    set_serpent_net(n, c.character_id() == Some(crate::enemies::SERPENT_CHAR_ID));
+                }
+            }
             // No Owned list from every engaged player yet: we cannot tell what they own.
             let Some(theirs) = theirs else { return };
             let Some(w) = wcm() else { return };
@@ -3529,17 +3569,31 @@ pub(crate) mod ownfill {
             let me_down = crate::bossrules::spectating();
             let down = crate::world::down_slots();
             let mut alive_ids = HashMap::new();
-            for c in enemies() {
+            for c in all_enemies {
                 let Some(n) = netai::net_id(c) else { continue };
                 let is_serpent = c.character_id() == Some(crate::enemies::SERPENT_CHAR_ID);
-                set_serpent_net(n, is_serpent);
                 if is_serpent || c.entity_id().is_some_and(crate::bosses::dormant_phase_now) {
+                    set_no_db_handoff(n, false);
                     continue;
                 }
                 if c.hp().is_none_or(|hp| hp <= 0) {
+                    set_no_db_handoff(n, false);
                     continue;
                 }
                 let Some(p) = c.position() else { continue };
+                let no_handoff = if is_boss(c) {
+                    let ent = c.entity_id().unwrap_or(-1);
+                    let yieldable = chr_is_client_yieldable_boss(c, gauge);
+                    let fake_death = crate::bosses::has_fake_death(ent);
+                    let enc_defeated = crate::bosses::encounter_of(ent)
+                        .is_some_and(|e| crate::game::event_flag(e.defeat_flag) == Some(true));
+                    let lives0 = crate::livesync::lives0_of(c);
+                    let lives = crate::livesync::read_data(c).map_or(lives0, |d| d.4);
+                    block_db_ownership_handoff(true, yieldable, fake_death, enc_defeated, lives0, lives)
+                } else {
+                    false
+                };
+                set_no_db_handoff(n, no_handoff);
                 alive_ids.insert(n, (c, p));
             }
             // Ours first: still needed?
@@ -3650,7 +3704,7 @@ pub(crate) mod ownfill {
             if !me_down {
                 for (&n, &(c, p)) in &alive_ids {
                     let (d_me, ds) = dists(p);
-                    if dblock::peer_locked(n) {
+                    if dblock::peer_locked(n) && !blocks_db_handoff(n) {
                         continue;
                     }
                     let puppet = d_me <= 60.0 && crate::statelog::owner_team_state(c.0).is_some_and(|(_, on)| on);
@@ -3715,7 +3769,7 @@ pub(crate) mod ownfill {
                         .filter(|&(n, v)| {
                             let boss = crate::bosses::is_boss_or_miniboss_entity(v.0)
                                 || alive_ids.get(n).is_some_and(|&(c, _)| is_boss(c));
-                            let yielded_now = dblock::peer_locked(*n)
+                            let yielded_now = (dblock::peer_locked(*n) && !blocks_db_handoff(*n))
                                 || (yielded.binary_search(n).is_ok()
                                     && !dblock::our_lock_active(*n)
                                     && alive_ids.get(n).is_some_and(|&(c, _)| chr_is_client_yieldable_boss(c, gauge)));
@@ -4492,18 +4546,19 @@ pub(crate) mod dblock {
             return;
         }
         let now = crate::game::now_ms();
+        let allow_handoff = !ownfill::blocks_db_handoff(n);
         let Ok(mut g) = TABLE.try_lock() else { return };
         match g.on_ours(n, now) {
             Ours::New => {
                 set_ours(n, true);
-                ownfill::set_db_take(n, true);
+                ownfill::set_db_take(n, allow_handoff);
                 ownfill::set_db_yield(n, false);
                 OURS_NEW.fetch_add(1, Ordering::Relaxed);
                 log_limited(format!("deathblow: enemy {n:#x} locked by us (our throw {id}, {} s; the other players' attempts on it will not start)", LOCK_MS / 1000));
             }
             Ours::Held => {
                 set_ours(n, true);
-                ownfill::set_db_take(n, true);
+                ownfill::set_db_take(n, allow_handoff);
                 ownfill::set_db_yield(n, false);
             }
             Ours::PeerHolds(l) => {
@@ -4547,18 +4602,19 @@ pub(crate) mod dblock {
             }
         };
         let rtt_ms = rtt.unwrap_or(DEFAULT_RTT_MS);
+        let allow_handoff = !ownfill::blocks_db_handoff(n);
         match d {
             Theirs::New => {
                 set_peer(n, true);
                 ownfill::set_db_take(n, false);
-                ownfill::set_db_yield(n, true);
+                ownfill::set_db_yield(n, allow_handoff);
                 PEERS_NEW.fetch_add(1, Ordering::Relaxed);
                 log_limited(format!("deathblow: enemy {n:#x} locked by peer {origin} (its throw {id}; ours on it cannot start for {} s)", LOCK_MS / 1000));
             }
             Theirs::Held => {
                 set_peer(n, true);
                 ownfill::set_db_take(n, false);
-                ownfill::set_db_yield(n, true);
+                ownfill::set_db_yield(n, allow_handoff);
             }
             Theirs::WeKeep { lead, tie } => {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4573,7 +4629,7 @@ pub(crate) mod dblock {
                 set_ours(n, false);
                 set_peer(n, true);
                 ownfill::set_db_take(n, false);
-                ownfill::set_db_yield(n, true);
+                ownfill::set_db_yield(n, allow_handoff);
                 GAVE_WAY.fetch_add(1, Ordering::Relaxed);
                 log_limited(format!(
                     "deathblow: our attempt on {n:#x} suppressed (peer first): peer {origin}'s throw {id} applied, ours gives way ({}, rtt {rtt_ms} ms)",
@@ -4582,7 +4638,7 @@ pub(crate) mod dblock {
             }
             Theirs::OtherKeeps(other) => {
                 ownfill::set_db_take(n, false);
-                ownfill::set_db_yield(n, true);
+                ownfill::set_db_yield(n, allow_handoff);
                 DROPPED.fetch_add(1, Ordering::Relaxed);
                 THROW_DROPS.fetch_add(1, Ordering::Relaxed);
                 log_limited(format!(
@@ -4596,7 +4652,7 @@ pub(crate) mod dblock {
                 set_ours(n, false);
                 set_peer(n, true);
                 ownfill::set_db_take(n, false);
-                ownfill::set_db_yield(n, true);
+                ownfill::set_db_yield(n, allow_handoff);
                 if prev == Holder::Us {
                     GAVE_WAY.fetch_add(1, Ordering::Relaxed);
                 }
@@ -4695,6 +4751,18 @@ pub(crate) mod dblock {
     }
 }
 
+/// True when a wire-form combat packet (`T_THROW`, `T_DAMAGE`, `T_HIT2`) targets a Great Serpent
+/// (`c5010`), which stays fully local per machine so each player can execute its scripted deathblows.
+pub(crate) fn is_serpent_combat_packet(t: u8, d: &[u8], is_serpent: impl Fn(u16) -> bool) -> bool {
+    let off = match t {
+        T_THROW => THROW_DEFENDER,
+        T_DAMAGE => 0x00,
+        T_HIT2 => 0x04,
+        _ => return false,
+    };
+    get_u16(d, off).is_some_and(is_serpent)
+}
+
 /// A complete game packet on link `from` (unreliable or from the lane): kept while
 /// engaged with that link's current generation. Host: a client's broadcast is applied
 /// here and goes on to the other engaged clients.
@@ -4704,6 +4772,9 @@ fn on_game(from: u8, t: u8, body: &[u8]) {
         Some((generation, origin, mode, d))
             if accepts(from, generation) && origin_ok(host, from, origin, ME.load(Ordering::Relaxed)) =>
         {
+            if whitelisted(t as u32) && is_serpent_combat_packet(t, d, ownfill::is_serpent_net) {
+                return;
+            }
             // The deathblow lock decides before the host relays: a dropped 18 (another
             // player keeps the enemy) reaches neither our game nor the other clients (§39, §5.20).
             if t == T_THROW && whitelisted(t as u32) && !dblock::on_received(origin, d) {
@@ -8241,6 +8312,42 @@ mod dblock_tests {
     fn serpent_throws_are_dropped_for_remote_peers() {
         assert!(super::dblock::should_drop_serpent_throw(true));
         assert!(!super::dblock::should_drop_serpent_throw(false));
+    }
+
+    #[test]
+    fn block_db_ownership_handoff_rules() {
+        // 2-orb boss on orb 1: block handoff so host keeps ownership mid-fight.
+        assert!(super::ownfill::block_db_ownership_handoff(true, false, false, false, 2, 2));
+        // Final orb (`lives == 1`) or 1-orb boss (`lives0 == 1`): allow finisher handoff.
+        assert!(!super::ownfill::block_db_ownership_handoff(true, false, false, false, 2, 1));
+        assert!(!super::ownfill::block_db_ownership_handoff(true, false, false, false, 1, 1));
+        assert!(!super::ownfill::block_db_ownership_handoff(true, false, false, false, 1, 0));
+        // Guardian Ape fake-death Phase 1: block until defeat flag is set.
+        assert!(super::ownfill::block_db_ownership_handoff(true, false, true, false, 1, 1));
+        assert!(!super::ownfill::block_db_ownership_handoff(true, false, true, true, 1, 1));
+        // Client-yieldable stealth miniboss or non-boss: always allow handoff.
+        assert!(!super::ownfill::block_db_ownership_handoff(true, true, false, false, 2, 2));
+        assert!(!super::ownfill::block_db_ownership_handoff(false, false, false, false, 2, 2));
+    }
+
+    #[test]
+    fn serpent_combat_packets_are_isolated() {
+        let mut throw = vec![0u8; 0x2C];
+        throw[0x20..0x22].copy_from_slice(&0x0501u16.to_le_bytes());
+        let mut dmg = vec![0u8; 0x10];
+        dmg[0x00..0x02].copy_from_slice(&0x0501u16.to_le_bytes());
+        let mut hit2 = vec![0u8; 0x10];
+        hit2[0x04..0x06].copy_from_slice(&0x0501u16.to_le_bytes());
+        let is_s = |n: u16| n == 0x0501;
+        let not_s = |_n: u16| false;
+
+        assert!(super::is_serpent_combat_packet(super::T_THROW, &throw, is_s));
+        assert!(super::is_serpent_combat_packet(super::T_DAMAGE, &dmg, is_s));
+        assert!(super::is_serpent_combat_packet(super::T_HIT2, &hit2, is_s));
+        assert!(!super::is_serpent_combat_packet(super::T_THROW, &throw, not_s));
+        assert!(!super::is_serpent_combat_packet(super::T_DAMAGE, &dmg, not_s));
+        assert!(!super::is_serpent_combat_packet(super::T_HIT2, &hit2, not_s));
+        assert!(!super::is_serpent_combat_packet(super::T_MOVE, &dmg, is_s));
     }
 
     #[test]

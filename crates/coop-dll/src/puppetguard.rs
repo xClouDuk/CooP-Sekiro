@@ -73,6 +73,12 @@ pub fn skip_type5_for_deathblow(caller_rva: usize, our_lock: bool) -> bool {
     caller_rva == TYPE5_SET_HP_RET && our_lock
 }
 
+/// Skip Type-5 remote HP writes onto the Great Serpent (`c5010`), which runs locally
+/// per machine so the host's Serpent state cannot kill or refill the client's copy.
+pub fn skip_type5_for_serpent(caller_rva: usize, any_serpent: bool) -> bool {
+    caller_rva == TYPE5_SET_HP_RET && any_serpent
+}
+
 extern "C" fn set_hp_detour(data: usize, hp: i32, caller: usize) -> u64 {
     let caller_rva = caller.wrapping_sub(game::module_base());
     let mut puppet = None;
@@ -102,6 +108,13 @@ extern "C" fn set_hp_detour(data: usize, hp: i32, caller: usize) -> u64 {
                 ));
             }
         }
+        return 0;
+    }
+    if skip_type5_for_serpent(caller_rva, crate::nsession::ownfill::any_serpent())
+        && let Some(chr) = game::read_ptr(data + DATA_OWNER)
+        && let Some(net) = game::read::<u16>(chr + CHR_NET_ID)
+        && crate::nsession::ownfill::is_serpent_net(net)
+    {
         return 0;
     }
     let f: extern "C" fn(usize, i32) -> u64 = unsafe { std::mem::transmute(TRAMP.load(Ordering::Acquire)) };
@@ -203,5 +216,12 @@ mod tests {
         assert!(skip_type5_for_deathblow(TYPE5_SET_HP_RET, true));
         assert!(!skip_type5_for_deathblow(TYPE5_SET_HP_RET, false));
         assert!(!skip_type5_for_deathblow(0x9EE802, true));
+    }
+
+    #[test]
+    fn type5_skipped_for_serpent_only_from_type5_caller() {
+        assert!(skip_type5_for_serpent(TYPE5_SET_HP_RET, true));
+        assert!(!skip_type5_for_serpent(TYPE5_SET_HP_RET, false));
+        assert!(!skip_type5_for_serpent(0x9EE802, true));
     }
 }
