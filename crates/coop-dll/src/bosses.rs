@@ -476,6 +476,23 @@ pub fn is_peer_active_boss(entity: i32) -> bool {
     entity > 0 && PEER_ACTIVE_BOSSES.iter().any(|a| a.load(Ordering::Acquire) == entity)
 }
 
+/// Pure predicate: `entity` is an intermediate phase of an encounter and a connected peer is
+/// already actively fighting a later/final phase of that same encounter.
+pub fn is_peer_in_later_phase(entity: i32, peer_active: impl Fn(i32) -> bool) -> bool {
+    if !is_intermediate_phase(entity) {
+        return false;
+    }
+    encounter_of(entity)
+        .is_some_and(|enc| enc.final_entities.iter().any(|&f| f != entity && peer_active(f)))
+}
+
+/// Live query using `PEER_ACTIVE_BOSSES`: true when a connected peer is already fighting a later
+/// phase of `entity`'s encounter (e.g. peer fighting Sword Saint Isshin `1120860` while our local
+/// Genichiro `1120830` is still standing).
+pub fn peer_in_later_phase_now(entity: i32) -> bool {
+    is_peer_in_later_phase(entity, is_peer_active_boss)
+}
+
 /// Live query: whether `entity` is currently a dormant later-phase boss (`1000810`, `1110801`,
 /// `1110920`, `1120860`) or a dormant Phase-2 companion/illusion (`1700852`, `1000901`, `2500851`..`854`).
 pub fn dormant_phase_now(entity: i32) -> bool {
@@ -826,5 +843,18 @@ mod tests {
         // Non-dormant fast path returns false without touching game memory
         assert!(!dormant_phase_now(1100100));
         assert!(!dormant_phase_now(1700800));
+    }
+
+    #[test]
+    fn peer_in_later_phase_identifies_intermediate_phases_only() {
+        assert!(is_peer_in_later_phase(1120830, |e| e == 1120860));
+        assert!(is_peer_in_later_phase(1110800, |e| e == 1110801));
+        assert!(is_peer_in_later_phase(1000800, |e| e == 1000810));
+        assert!(is_peer_in_later_phase(1110900, |e| e == 1110920));
+        // Negative cases: final entity, unrelated boss, Guardian Ape fake-death, or peer not in final phase.
+        assert!(!is_peer_in_later_phase(1120860, |e| e == 1120860));
+        assert!(!is_peer_in_later_phase(1120830, |e| e == 1110801));
+        assert!(!is_peer_in_later_phase(1120830, |e| e == 1120830));
+        assert!(!is_peer_in_later_phase(1700800, |e| e == 1700800));
     }
 }

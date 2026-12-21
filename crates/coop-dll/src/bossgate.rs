@@ -40,9 +40,8 @@ use crate::world::{self, World};
 /// Settings file `boss_start_gate` ([GAMEPLAY], default 1).
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// Nearer than this to the friend (same block) = near their fight (announcement only;
-/// held fight-start flags stay held until fight end so fog walls never lock clients out).
-pub const NEAR_M: f32 = 10.0;
+/// Nearer than this to the friend (same block) = near their fight.
+pub const NEAR_M: f32 = 60.0;
 const PRE_HOLD: Duration = Duration::from_secs(4);
 const PRE_HOLD_LEARNED: Duration = Duration::from_secs(90);
 /// Gated flags applied this long before the friend's `EV_BOSS(1)` belong to its start.
@@ -66,8 +65,20 @@ pub fn gated_kind(id: u32) -> bool {
 }
 
 /// Group-1 k=5 upper flags (`1AAB5800..=1AAB5999`): Sekiro EMEVD boss-arena / fog-wall flags.
+/// Excludes explicit encounter `phase_flags` and Divine Dragon's scripted phase-2/finisher
+/// flags (`12505888`, `12505889`).
 pub fn is_boss_arena_flag(id: u32) -> bool {
-    id / 10_000_000 % 10 == 1 && id / 1000 % 10 == 5 && (id % 1000) >= 800 && !crate::bosses::is_phase_flag(id)
+    id / 10_000_000 % 10 == 1
+        && id / 1000 % 10 == 5
+        && (id % 1000) >= 800
+        && !crate::bosses::is_phase_flag(id)
+        && !matches!(id, 12_505_888 | 12_505_889)
+}
+
+/// Flags that bossgate must never hold, revert, or learn (Divine Dragon scripted progression
+/// flags and known persistent door flags).
+fn is_non_gateable_flag(id: u32) -> bool {
+    matches!(id, 12_505_888 | 12_505_889) || crate::doors::is_known_door_flag(id)
 }
 
 /// "entity flag flag ..." per line; bad lines and tokens are skipped.
@@ -78,7 +89,7 @@ pub fn parse_learned(text: &str) -> HashMap<i32, Vec<u32>> {
         let mut it = line.split_whitespace();
         let Some(entity) = it.next().and_then(|s| s.trim_end_matches(':').parse::<i32>().ok()) else { continue };
         let flags = out.entry(entity).or_default();
-        for f in it.filter_map(|s| s.parse::<u32>().ok()).filter(|&f| gated_kind(f)) {
+        for f in it.filter_map(|s| s.parse::<u32>().ok()).filter(|&f| gated_kind(f) && !is_non_gateable_flag(f)) {
             if !flags.contains(&f) && flags.len() < MAX_PER_BOSS {
                 flags.push(f);
             }
@@ -229,7 +240,7 @@ fn learn_into(
     let list = learned.entry(entity).or_default();
     let mut n = 0;
     for id in ids {
-        if gated_kind(id) && !per.is_some_and(|s| s.contains(&id)) && !list.contains(&id) && list.len() < MAX_PER_BOSS {
+        if gated_kind(id) && !is_non_gateable_flag(id) && !per.is_some_and(|s| s.contains(&id)) && !list.contains(&id) && list.len() < MAX_PER_BOSS {
             list.push(id);
             learned_all.insert(id);
             n += 1;
@@ -247,17 +258,18 @@ fn gate_flag(pg: &mut PeerGate, learned: bool, id: u32, on: bool, now: Instant) 
         return (false, false);
     }
     if pg.fight.is_some() {
-        if !pg.own_emevd_boss {
+        if pg.away || (!pg.own_emevd_boss && is_boss_arena_flag(id)) {
             pg.pre.retain(|e| e.0 != id);
             pg.hold(id, on);
             return (true, true);
         }
-        // In our own EMEVD fight as well: this newer value wins over anything still waiting.
+        // In our own EMEVD fight, or near a peer with a non-arena flag (e.g. a door/shortcut):
+        // this newer value wins over anything still waiting.
         pg.pre.retain(|e| e.0 != id);
         pg.held.retain(|e| e.0 != id);
         return (false, false);
     }
-    if pg.away || (!pg.own_emevd_boss && (learned || is_boss_arena_flag(id))) {
+    if pg.away || (!pg.own_emevd_boss && is_boss_arena_flag(id)) {
         pg.pre.retain(|e| e.0 != id);
         pg.pre.push((id, on, now, learned));
         return (true, false);
@@ -271,7 +283,7 @@ fn gate_flag(pg: &mut PeerGate, learned: bool, id: u32, on: bool, now: Instant) 
 /// player whose world wrote it. True = held here (the gate applies or drops it later);
 /// false = apply now as usual.
 pub fn hold_friend_flag(origin: PeerId, id: u32, on: bool) -> bool {
-    if !gated_kind(id) {
+    if !gated_kind(id) || is_non_gateable_flag(id) {
         return false;
     }
     with(|g| {
@@ -333,7 +345,7 @@ pub fn learn_own(entity: i32, entries: &[(i64, u32, bool)]) {
         g.load();
         let ids: Vec<u32> = entries
             .iter()
-            .filter(|(ms, id, on)| *on && (-OWN_BEFORE_MS..=OWN_AFTER_MS).contains(ms) && world::should_sync(*id))
+            .filter(|(ms, id, on)| *on && (-OWN_BEFORE_MS..=OWN_AFTER_MS).contains(ms) && !is_non_gateable_flag(*id) && world::should_sync(*id))
             .map(|e| e.1)
             .collect();
         let n = g.learn(entity, ids);
@@ -359,7 +371,7 @@ fn split_pre(
     now: Instant,
 ) -> (Vec<(u32, bool, Instant, bool)>, Vec<(u32, bool, Instant, bool)>) {
     pre.into_iter().partition(|&(fid, _, t, learned)| {
-        let hold = away || (!own_emevd_boss && (learned || is_boss_arena_flag(fid)));
+        let hold = away || (!own_emevd_boss && is_boss_arena_flag(fid));
         !hold || now.duration_since(t) >= if learned { PRE_HOLD_LEARNED } else { PRE_HOLD }
     })
 }
@@ -422,7 +434,15 @@ fn tick_peer(
         let entity = pg.fight.map_or(0, |f| f.entity);
         let mut back = Vec::new();
         for &(t, fid, before, value) in &pg.recent {
-            if should_revert_recent(now.duration_since(t), before, value, fid, world::get_flag(fm, fid)) {
+            if should_revert_recent(
+                now.duration_since(t),
+                before,
+                value,
+                fid,
+                world::get_flag(fm, fid),
+                pg.away,
+                crate::doors::is_known_door_flag(fid),
+            ) {
                 back.push((fid, before, value));
             }
         }
@@ -480,7 +500,7 @@ fn tick_peer(
         let (due, keep) = split_pre(std::mem::take(&mut pg.pre), away, own_emevd_boss, now);
         pg.pre = keep;
         for (fid, on, ..) in due {
-            if away || !own_emevd_boss {
+            if away || (!own_emevd_boss && is_boss_arena_flag(fid)) {
                 pg.recent.push_back((now, fid, world::get_flag(fm, fid), on));
             }
             apply.push((fid, on));
@@ -599,9 +619,24 @@ pub fn stats() -> String {
 }
 
 /// Pure predicate: should a recently written peer flag be switched back when a boss
-/// fight starts? Never revert explicit boss phase-transition flags (`ENCOUNTERS.phase_flags`).
-fn should_revert_recent(elapsed: Duration, before: bool, value: bool, fid: u32, current: bool) -> bool {
-    elapsed <= START_WINDOW && before != value && !crate::bosses::is_phase_flag(fid) && current == value
+/// fight starts? Never revert door flags, explicit boss phase-transition flags, or Divine
+/// Dragon's scripted flags (`12505888`/`12505889`), and when near only revert boss-arena flags.
+fn should_revert_recent(
+    elapsed: Duration,
+    before: bool,
+    value: bool,
+    fid: u32,
+    current: bool,
+    away: bool,
+    is_door: bool,
+) -> bool {
+    elapsed <= START_WINDOW
+        && before != value
+        && !is_door
+        && !crate::bosses::is_phase_flag(fid)
+        && !matches!(fid, 12_505_888 | 12_505_889)
+        && (away || is_boss_arena_flag(fid))
+        && current == value
 }
 
 #[cfg(test)]
@@ -632,9 +667,12 @@ mod tests {
         let mut new = PeerGate::default();
         assert_eq!(gate_flag(&mut far, false, 11_105_800, true, now), (true, true));
         assert_eq!(far.held, vec![(11_105_800, true)]);
-        // Near a fighting peer without our own EMEVD fight active: still held so fog walls stay passable.
+        // Near a fighting peer without our own EMEVD fight active: boss-arena fog wall flag is
+        // still held so fog walls stay passable, while non-arena flags (doors/shortcuts) apply.
         assert_eq!(gate_flag(&mut near_no_emevd, false, 11_105_800, true, now), (true, true));
         assert_eq!(near_no_emevd.held, vec![(11_105_800, true)]);
+        assert_eq!(gate_flag(&mut near_no_emevd, true, 11_120_650, true, now), (false, false));
+        assert_eq!(gate_flag(&mut near_no_emevd, false, 21_005_024, true, now), (false, false));
         assert_eq!(gate_flag(&mut near_own_emevd, false, 11_105_800, true, now), (false, false));
         assert_eq!(gate_flag(&mut new, false, 11_105_800, true, now), (false, false));
         // Away from a peer without a fight: a short wait (learned start flags: long).
@@ -642,11 +680,12 @@ mod tests {
         assert_eq!(gate_flag(&mut idle, true, 11_105_801, true, now), (true, false));
         assert_eq!(idle.pre.len(), 1);
         assert!(idle.pre[0].3, "learned");
-        // Coming near only drops non-arena / non-learned flags when not in an active fight.
+        // Coming near only holds boss-arena flags when not in an active fight (never poisoned learned non-arena flags).
         idle.away = false;
-        assert_eq!(gate_flag(&mut idle, false, 11_105_101, false, now), (false, false));
+        assert_eq!(gate_flag(&mut idle, true, 11_105_101, false, now), (false, false));
         assert_eq!(gate_flag(&mut idle, false, 11_105_801, true, now), (true, false));
         assert_eq!(idle.pre.len(), 1);
+        assert_eq!(NEAR_M, 60.0);
     }
 
     #[test]
@@ -656,11 +695,22 @@ mod tests {
         assert!(!is_boss_arena_flag(11_105_100));
         assert!(!is_boss_arena_flag(9301));
         assert!(!is_boss_arena_flag(11_005_812)); // phase transition flag
+        assert!(!is_boss_arena_flag(12_505_888)); // Divine Dragon phase-2 trees
+        assert!(!is_boss_arena_flag(12_505_889)); // Divine Dragon final attack trigger
 
         let now = Instant::now();
-        let (due, keep) = split_pre(vec![(11_705_834, true, now, false), (11_105_100, true, now, false)], false, false, now);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].0, 11_105_100);
+        let (due, keep) = split_pre(
+            vec![
+                (11_705_834, true, now, false),
+                (11_105_100, true, now, true), // poisoned learned non-arena flag releases immediately when near
+                (12_505_888, true, now, false),
+                (12_505_889, true, now, false),
+            ],
+            false,
+            false,
+            now,
+        );
+        assert_eq!(due.iter().map(|e| e.0).collect::<Vec<_>>(), vec![11_105_100, 12_505_888, 12_505_889]);
         assert_eq!(keep.len(), 1);
         assert_eq!(keep[0].0, 11_705_834);
     }
@@ -726,9 +776,14 @@ mod tests {
 
     #[test]
     fn phase_flags_are_never_reverted_at_fight_start() {
-        assert!(!should_revert_recent(Duration::from_secs(1), false, true, 11005812, true));
-        assert!(!should_revert_recent(Duration::from_secs(1), false, true, 9311, true));
-        assert!(should_revert_recent(Duration::from_secs(1), false, true, 11_105_800, true));
-        assert!(!should_revert_recent(START_WINDOW + Duration::from_secs(1), false, true, 11_105_800, true));
+        assert!(!should_revert_recent(Duration::from_secs(1), false, true, 11005812, true, true, false));
+        assert!(!should_revert_recent(Duration::from_secs(1), false, true, 9311, true, true, false));
+        assert!(!should_revert_recent(Duration::from_secs(1), false, true, 12_505_888, true, true, false));
+        assert!(!should_revert_recent(Duration::from_secs(1), false, true, 12_505_889, true, true, false));
+        assert!(!should_revert_recent(Duration::from_secs(1), false, true, 11_105_800, true, true, true)); // door flag
+        assert!(!should_revert_recent(Duration::from_secs(1), false, true, 11_105_100, true, false, false)); // near non-arena
+        assert!(should_revert_recent(Duration::from_secs(1), false, true, 11_105_800, true, false, false)); // near arena
+        assert!(should_revert_recent(Duration::from_secs(1), false, true, 11_105_100, true, true, false)); // away non-door
+        assert!(!should_revert_recent(START_WINDOW + Duration::from_secs(1), false, true, 11_105_800, true, true, false));
     }
 }

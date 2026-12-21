@@ -136,10 +136,12 @@ impl Class {
         self != Class::One
     }
 
-    /// Guarded persistent doors only; `Class::OneLoop` (repeatable levers/lifts) can
-    /// legitimately toggle both ways and must not be pinned open by `door_flags`.
+    /// Guarded persistent flag-bearing ObjAct doors (`Door`, `OneDirDoor`, and `OneLoop` —
+    /// live Sekiro scans show Ashina Outskirts/Castle/Reservoir doors use `OneLoop` with
+    /// `6AABB0xxx` flags while `Door`/`OneDirDoor` counts are 0). `Class::One` (chests,
+    /// Shinobi Axe shrine doors, Great Serpent palanquin) stays un-guarded and per-player.
     fn has_door_guard(self) -> bool {
-        matches!(self, Class::Door | Class::OneDirDoor)
+        matches!(self, Class::Door | Class::OneDirDoor | Class::OneLoop)
     }
 }
 
@@ -329,10 +331,10 @@ fn scan(mem: &impl Mem, base: usize) -> (Vec<Door>, Report) {
     (out, r)
 }
 
-/// Persistent doors (`Class::Door | Class::OneDirDoor`) are synced across peers via
-/// `EV_OBJACT`. Non-door `Class::One` / `OneLoop` ObjActs (treasure chests, the Shinobi
-/// Axe shrine doors, Great Serpent palanquin, repeatable levers) must remain per-player
-/// so opening or looting them never locks another player out.
+/// Persistent flag-bearing doors (`Class::Door | Class::OneDirDoor | Class::OneLoop`) are
+/// synced across peers via `EV_OBJACT`. Non-door `Class::One` ObjActs (treasure chests, the
+/// Shinobi Axe shrine doors, Great Serpent palanquin) must remain per-player so opening or
+/// looting them never locks another player out.
 pub fn should_sync_objact(is_guard_door: bool, _native_obj_event: bool) -> bool {
     is_guard_door
 }
@@ -365,9 +367,11 @@ fn ignore_off_decision(on: bool, here_on: Option<bool>, known_door: bool, rest_q
     !on && here_on == Some(true) && known_door && !rest_quiet
 }
 
-/// Door flags are map flags (group 1 / 2) [ARV from the live ids].
+/// Door flags are map flags (group 1 / 2) or ObjAct OneLoop door flags (group 6, k = 0,
+/// e.g. `61100610`, `61110602`, `61120700`, synced by `world::should_sync`).
 fn map_flag(id: u32) -> bool {
-    matches!(id / 10_000_000 % 10, 1 | 2)
+    let top = id / 10_000_000 % 10;
+    matches!(top, 1 | 2) || (top == 6 && (id / 1000 % 10) == 0)
 }
 
 /// An animation is an ObjAct player animation (full id or id within its category, as
@@ -628,6 +632,20 @@ pub fn ignore_friend_off(id: u32, on: bool) -> bool {
         note_log(s, || format!("doors: the friend switched door flag {id} off (its ObjAct toggle); ignored, it stays on here ({n} so far)"));
     });
     true
+}
+
+/// True when `id` is a known door flag (either a Group-6 `k == 0` ObjAct door flag or any
+/// flag discovered in `door_flags` / `candidates`). Uses `try_lock` so callers like
+/// `bossgate` can never deadlock.
+pub fn is_known_door_flag(id: u32) -> bool {
+    if id / 10_000_000 % 10 == 6 && (id / 1000 % 10) == 0 {
+        return true;
+    }
+    STATE
+        .try_lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| known_door(s, id)))
+        .unwrap_or(false)
 }
 
 /// world.rs, a new session: the friend's door flags of the last one no longer count.
@@ -1013,6 +1031,8 @@ mod tests {
     #[test]
     fn flag_and_anim_filters() {
         assert!(map_flag(21005024) && map_flag(11000670));
+        assert!(map_flag(61120700) && map_flag(61100610));
+        assert!(!map_flag(61121700));
         assert!(!map_flag(9900) && !map_flag(71000000) && !map_flag(31000000));
         let set: HashSet<u32> = [700250].into_iter().collect();
         assert!(is_objact_anim(700250, &set));
@@ -1021,9 +1041,9 @@ mod tests {
     }
 
     #[test]
-    fn oneloop_excluded_from_door_guard_and_all_primary_acts_scanned() {
+    fn flag_bearing_door_classes_guarded_and_one_state_excluded() {
         assert!(!Class::One.has_door_guard());
-        assert!(!Class::OneLoop.has_door_guard());
+        assert!(Class::OneLoop.has_door_guard());
         assert!(Class::Door.has_door_guard());
         assert!(Class::OneDirDoor.has_door_guard());
         let m = world(
@@ -1037,11 +1057,11 @@ mod tests {
             1,
         );
         let (_, r) = scan(&m, BASE);
-        assert_eq!(r.door_flags, vec![21005024, 11000671]);
-        assert_eq!(r.non_door_flags, vec![11000670]);
+        assert_eq!(r.door_flags, vec![21005024, 11000670, 11000671]);
+        assert!(r.non_door_flags.is_empty());
         let acts = scan_acts(&m, BASE);
         let idxs: Vec<(i32, bool)> = acts.iter().map(|a| (a.index, a.guard)).collect();
-        assert_eq!(idxs, vec![(0, false), (1, true), (3, false), (4, true)]);
+        assert_eq!(idxs, vec![(0, false), (1, true), (3, true), (4, true)]);
     }
 
     #[test]

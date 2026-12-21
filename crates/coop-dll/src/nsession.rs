@@ -3299,6 +3299,16 @@ pub(crate) mod ownfill {
         DB_YIELD.clear();
     }
 
+    /// When a connected peer is already fighting a later phase of a multi-phase boss,
+    /// treat `rivals` as empty so the local player can take ComAI ownership of the stuck
+    /// prior phase (e.g. Genichiro `1120830` while the host fights Isshin `1120860`).
+    pub(crate) fn effective_boss_rivals<'a>(
+        rivals: &'a [(u8, Option<f32>)],
+        peer_in_later_phase: bool,
+    ) -> &'a [(u8, Option<f32>)] {
+        if peer_in_later_phase { &[] } else { rivals }
+    }
+
     pub fn clear_all() {
         ANY.store(false, Ordering::Release);
         for b in &BITS {
@@ -3653,7 +3663,9 @@ pub(crate) mod ownfill {
                 }
                 *conflict = None;
                 let rivals = boss_rivals(&ds, down);
-                let kept = if boss { keep_boss(me, d_me, &rivals) } else { keep(me, d_me, &rivals) };
+                let peer_later = boss && crate::bosses::peer_in_later_phase_now(c.entity_id().unwrap_or(-1));
+                let eff_rivals = effective_boss_rivals(&rivals, peer_later);
+                let kept = if boss { keep_boss(me, d_me, eff_rivals) } else { keep(me, d_me, &rivals) };
                 if kept {
                     *beyond = None;
                 } else if give_back_due(Some(now.duration_since(*beyond.get_or_insert(now)))) {
@@ -3725,10 +3737,12 @@ pub(crate) mod ownfill {
                         continue;
                     }
                     let rivals = boss_rivals(&ds, down);
+                    let peer_later = boss && crate::bosses::peer_in_later_phase_now(c.entity_id().unwrap_or(-1));
+                    let eff_rivals = effective_boss_rivals(&rivals, peer_later);
                     let take = if puppet {
                         true
                     } else if boss {
-                        wanted_boss(me, d_me, &rivals)
+                        wanted_boss(me, d_me, eff_rivals)
                     } else {
                         wanted(me, d_me, &rivals)
                     };
@@ -3773,7 +3787,7 @@ pub(crate) mod ownfill {
                                 || (yielded.binary_search(n).is_ok()
                                     && !dblock::our_lock_active(*n)
                                     && alive_ids.get(n).is_some_and(|&(c, _)| chr_is_client_yieldable_boss(c, gauge)));
-                            boss && !yielded_now
+                            boss && !yielded_now && !crate::bosses::peer_in_later_phase_now(v.0)
                         })
                         .map(|(&n, _)| n)
                         .collect()
@@ -3820,6 +3834,14 @@ pub(crate) mod ownfill {
             assert_eq!(detour_decision(false, true, 0x0812, false, false, true, false, false), Some(1));
             // Normal enemy falls through when forced=false.
             assert_eq!(detour_decision(false, true, 0x0812, false, false, false, false, false), None);
+        }
+
+        #[test]
+        fn peer_in_later_phase_clears_rivals_for_local_takeover() {
+            let ds = [(0u8, Some(5.0))]; // Host alive nearby fighting Phase 2
+            assert!(!wanted_boss(1, 5.0, effective_boss_rivals(&ds, false)));
+            assert!(wanted_boss(1, 5.0, effective_boss_rivals(&ds, true)));
+            assert!(keep_boss(1, 5.0, effective_boss_rivals(&ds, true)));
         }
     }
 }

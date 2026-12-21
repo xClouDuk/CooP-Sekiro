@@ -1557,6 +1557,36 @@ pub struct BossRules {
     boss_pos_sent_at: Option<Instant>,
     boss_drift_seen: HashMap<i32, Instant>,
     boss_snap_at: HashMap<i32, Instant>,
+    phase2_catchup_since: HashMap<i32, Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase2Catchup {
+    None,
+    KillForEmevd,
+    ForceDead,
+}
+
+const PHASE2_FORCE_DEAD_AFTER: Duration = Duration::from_secs(2);
+
+/// Pure decision for `ensure_boss_visibility`'s phase-2 catch-up: when a peer is already in a
+/// later phase and our prior phase is still alive (or lacks the dead bit), invoke
+/// `kill_boss_for_emevd`, escalating to `ForceDead` after `PHASE2_FORCE_DEAD_AFTER`.
+pub(crate) fn phase2_catchup_action(still_alive: bool, waited: Option<Duration>) -> Phase2Catchup {
+    if !still_alive {
+        return Phase2Catchup::None;
+    }
+    if waited.is_some_and(|d| d >= PHASE2_FORCE_DEAD_AFTER) {
+        Phase2Catchup::ForceDead
+    } else {
+        Phase2Catchup::KillForEmevd
+    }
+}
+
+/// Pure decision for broadcasting `EV_BOSS(1, new_ent)` on a direct `GaugeSwitch` (non-cutscene
+/// phase transitions such as Lady Butterfly `1000800 -> 1000810`).
+pub(crate) fn should_send_boss_switch_event(old_ent: i32, new_ent: i32, restored_gauge: Option<i32>) -> bool {
+    new_ent > 0 && new_ent != old_ent && restored_gauge != Some(new_ent)
 }
 
 /// Minimum spacing between counted Guardian Ape HP recoveries (ignores rapid 1-2 s deathblow bounces).
@@ -2005,24 +2035,39 @@ impl BossRules {
             if bosses::dormant_phase_now(ent) || self.entity_done(ent, false) {
                 continue;
             }
-            // If a peer is already fighting Phase 2 (`ent`) while our prior phase still stands alive,
-            // finish Phase 1 locally so EMEVD enables Phase 2 cleanly.
+            // If a peer is already fighting Phase 2 (`ent`) while our prior phase still stands alive
+            // (or sits at 0 HP without the dead bit), run `kill_boss_for_emevd` so EMEVD transitions
+            // cleanly, escalating to `ForceDead` after 2 s if it still hasn't transitioned.
             if world.peer_bosses().any(|(_, e, _)| e == ent)
                 && let Some(prior) = bosses::prior_phase_of(ent)
                 && let Some(pchr) = game::chr_by_entity_id(prior)
-                && pchr.hp().is_some_and(|h| h > 0)
             {
-                if let Some((data, _, _, _, lives)) = crate::livesync::read_data(pchr)
-                    && lives > 0
-                {
-                    let _ = crate::livesync::set_lives(data, lives, 0, "phase2 catch-up");
-                }
-                let ok = crate::posture::set_hp(pchr, 0);
-                if self.vis_fix_logs < 20 {
-                    self.vis_fix_logs += 1;
-                    log::line(&format!(
-                        "boss: peer active on Phase 2 {ent} while Phase 1 {prior} still alive: dropped prior phase to 0 HP (ok = {ok})"
-                    ));
+                let still_alive = pchr.hp().is_some_and(|h| h > 0) || !crate::livesync::chr_dead_bit(pchr);
+                let first = still_alive.then(|| *self.phase2_catchup_since.entry(prior).or_insert(now));
+                match phase2_catchup_action(still_alive, first.map(|t| now.saturating_duration_since(t))) {
+                    Phase2Catchup::None => {
+                        self.phase2_catchup_since.remove(&prior);
+                    }
+                    Phase2Catchup::KillForEmevd => {
+                        let ok = crate::livesync::read_data(pchr)
+                            .is_some_and(|(data, ..)| crate::livesync::kill_boss_for_emevd(pchr, data));
+                        if self.vis_fix_logs < 20 {
+                            self.vis_fix_logs += 1;
+                            log::line(&format!(
+                                "boss: peer active on Phase 2 {ent} while Phase 1 {prior} still alive: kill_boss_for_emevd (ok = {ok})"
+                            ));
+                        }
+                    }
+                    Phase2Catchup::ForceDead => {
+                        self.phase2_catchup_since.insert(prior, now);
+                        let ok = crate::livesync::force_dead_for_phase_transition(prior);
+                        if self.vis_fix_logs < 20 {
+                            self.vis_fix_logs += 1;
+                            log::line(&format!(
+                                "boss: peer active on Phase 2 {ent} while Phase 1 {prior} still alive after 2 s: ForceDead fallback (ok = {ok})"
+                            ));
+                        }
+                    }
                 }
             }
             let Some(chr) = game::chr_by_entity_id(ent) else { continue };
@@ -2336,6 +2381,7 @@ impl BossRules {
         self.gauge_sync_at = None;
         self.restored_gauge = None;
         self.vis_check_at = None;
+        self.phase2_catchup_since.clear();
         self.reset_ape_tracker();
         bosses::set_peer_active_bosses(&[]);
         self.boss_while_alive = false;
@@ -2494,6 +2540,9 @@ impl BossRules {
                 let v = bosses::classify(Sig::GaugeSwitch { from: old.0, to: new.0 }, &flag_on);
                 if v == Verdict::FightGoesOn {
                     self.last_switch = Some((now, new.0));
+                }
+                if should_send_boss_switch_event(old.0, new.0, self.restored_gauge) {
+                    send(&mut net, world::EV_BOSS, 1, new.0);
                 }
                 if new.0 > 0 && new.1 > 0 {
                     send(&mut net, world::EV_BOSS_GAUGE, new.0, new.1);
@@ -4256,6 +4305,20 @@ mod tests {
         assert!(boss_gauge_scan_eligible(false, true, false));
         assert!(boss_gauge_scan_eligible(false, false, true));
         assert!(!boss_gauge_scan_eligible(false, false, false));
+    }
+
+    #[test]
+    fn phase2_catchup_and_gauge_switch_decisions() {
+        assert_eq!(phase2_catchup_action(false, None), Phase2Catchup::None);
+        assert_eq!(phase2_catchup_action(false, Some(Duration::from_secs(5))), Phase2Catchup::None);
+        assert_eq!(phase2_catchup_action(true, None), Phase2Catchup::KillForEmevd);
+        assert_eq!(phase2_catchup_action(true, Some(Duration::from_millis(1999))), Phase2Catchup::KillForEmevd);
+        assert_eq!(phase2_catchup_action(true, Some(Duration::from_secs(2))), Phase2Catchup::ForceDead);
+
+        assert!(should_send_boss_switch_event(1000800, 1000810, None));
+        assert!(!should_send_boss_switch_event(1000800, 1000800, None));
+        assert!(!should_send_boss_switch_event(1000800, 0, None));
+        assert!(!should_send_boss_switch_event(1000800, 1000810, Some(1000810)));
     }
 }
 

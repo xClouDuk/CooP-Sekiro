@@ -271,7 +271,16 @@ fn post(f: impl FnOnce(&mut Commands)) {
 /// instead of non-final orbs or fake-death phases; and completed Great Serpent (`c5010`)
 /// isolation (Type-5 HP guard, `T_THROW`/`T_DAMAGE`/`T_HIT2` filtering, early netId refresh, and
 /// boss-gauge exclusion).
-pub const MOD_VERSION: &str = "1.4.3-beta";
+/// 1.4.4-beta: Fixed closed `OneLoop` (`61xxxxxx`) doors by guarding and syncing flag-bearing
+/// `Class::OneLoop` ObjAct doors (while keeping `Class::One` chests/shrine doors/palanquin
+/// per-player) and accepting Group-6 `k == 0` door flags; stopped `bossgate` from reverting,
+/// learning, or holding non-arena door flags when near (`NEAR_M` restored to 60 m) and excluded
+/// Divine Dragon scripted flags (`12505888`, `12505889`); and fixed multi-phase boss transitions
+/// (e.g. Genichiro Way of Tomoe `1120830` -> Isshin `1120860`) by invoking `0x9EE7E0`/`0x9F7070`
+/// (with bounded `ForceDead` fallback) in `kill_boss_for_emevd` / phase-2 catch-up, broadcasting
+/// `EV_BOSS(1, new)` on `GaugeSwitch`, and allowing local ComAI takeover when a peer is already
+/// in a later phase.
+pub const MOD_VERSION: &str = "1.4.4-beta";
 
 const YELLOW: [f32; 4] = [1.0, 0.85, 0.3, 1.0];
 /// Nameplate: full opacity up to this distance, then slowly lighter.

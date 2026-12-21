@@ -102,6 +102,16 @@ const DATA_MAX_HP: usize = 0x134;
 const DATA_POSTURE: usize = 0x148;
 const DATA_MAX_POSTURE: usize = 0x14C;
 pub(crate) const DATA_LIVES: usize = 0x25C;
+/// `void (ChrIns*, u8 remote)`: Sekiro's ChrIns kill function (RE-DEATH-RESET.md §1.1).
+const CHR_DIE_RVA: usize = 0x9EE7E0;
+/// `void (ChrIns*)`: Sekiro's ChrIns death-state transition (called by `0x9EE7E0`).
+const CHR_DEATH_STATE_RVA: usize = 0x9F7070;
+const CHR_DEAD_FLAGS_OFF: usize = 0x1A11;
+const CHR_DEAD_BIT: u8 = 0x80;
+
+pub(crate) fn chr_dead_bit(chr: Chr) -> bool {
+    game::read::<u8>(chr.0 + CHR_DEAD_FLAGS_OFF).is_some_and(|b| (b & CHR_DEAD_BIT) != 0)
+}
 
 // --- Pure rules (unit tested) ---------------------------------------------------------
 
@@ -287,21 +297,47 @@ pub fn boss_tracked(entity: Option<i32>, gauge: Option<i32>) -> bool {
     entity.is_some_and(|e| e > 0 && (gauge == Some(e) || crate::bosses::is_boss_or_miniboss_entity(e)))
 }
 
-/// Drops a non-ForceDead boss/phase entity to `0 HP` so EMEVD `HP <= 0` transitions always fire.
-/// Clears the `NoDeath` bit (`data+0x228 & 0x04`) and falls back to writing `DATA_HP` directly
-/// if a `NoDeath` SpEffect still clamped `posture::set_hp(chr, 0)` at `1 HP` (e.g. Divine
-/// Dragon `2500800`, kneeling Sword Saint `1120860`, Lady Butterfly `1000810`, Genichiro `1110801`).
-fn kill_boss_for_emevd(chr: Chr, data: usize) -> bool {
+/// Drops a non-ForceDead boss/phase entity to `0 HP` and triggers Sekiro's death transition
+/// (`0x9EE7E0(chr, 0)`, or direct `DATA_HP = 0` + `chr+0x1A11 |= 0x80` + `0x9F7070(chr)` when a
+/// `NoDeath` SpEffect still clamped `posture::set_hp(chr, 0)` at `1 HP`) so EMEVD phase/death
+/// transitions always fire instead of leaving a standing zombie (e.g. Sword Saint Genichiro
+/// `1120830`, Divine Dragon `2500800`, kneeling Sword Saint `1120860`, Lady Butterfly `1000810`,
+/// Castle Genichiro `1110801`).
+pub(crate) fn kill_boss_for_emevd(chr: Chr, data: usize) -> bool {
     if let Some(flags) = game::read::<u8>(data + 0x228)
         && (flags & 0x05) != 0
     {
         let _ = game::write(data + 0x228, flags & !0x05);
     }
+    if let Some(lives) = game::read::<i32>(data + DATA_LIVES)
+        && lives > 0
+    {
+        let _ = set_lives(data, lives, 0, "kill_boss_for_emevd");
+    }
     let mut ok = posture::set_hp(chr, 0);
-    if chr.hp().is_some_and(|h| h > 0) {
+    if chr.hp().is_none_or(|h| h <= 0) {
+        let chr_die: extern "C" fn(usize, u8) = unsafe { std::mem::transmute(game::module_base() + CHR_DIE_RVA) };
+        chr_die(chr.0, 0);
+    } else {
         ok = game::write(data + DATA_HP, 0i32) || ok;
+        if let Some(b) = game::read::<u8>(chr.0 + CHR_DEAD_FLAGS_OFF) {
+            let _ = game::write(chr.0 + CHR_DEAD_FLAGS_OFF, b | CHR_DEAD_BIT);
+        }
+        let chr_death_state: extern "C" fn(usize) = unsafe { std::mem::transmute(game::module_base() + CHR_DEATH_STATE_RVA) };
+        chr_death_state(chr.0);
     }
     ok
+}
+
+/// Bounded fallback for intermediate phase entities (`1120830`, `1110800`, `1000800`, `1110900`):
+/// invokes EMEVD `ForceDead(entity, 0)` when `kill_boss_for_emevd` did not complete the transition.
+pub(crate) fn force_dead_for_phase_transition(entity: i32) -> bool {
+    if !crate::bosses::is_intermediate_phase(entity) {
+        return false;
+    }
+    let force_dead: extern "C" fn(u32, u8) = unsafe { std::mem::transmute(game::module_base() + 0x751F20) };
+    force_dead(entity as u32, 0);
+    true
 }
 
 /// The one writer of `data+0x25C` (also persist.rs): refuses and logs a raise.
