@@ -28,7 +28,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::game::{self, read, read_ptr};
@@ -50,7 +50,40 @@ const PGD_RECAST_POINT: usize = 0x150;
 /// Goods 1100 (Resurrective Power nodes), 1110 (temporary node), 2000 (Resurrection).
 const GOODS_NODES: u32 = 0x4000_044C;
 const GOODS_TEMP_NODE: u32 = 0x4000_0456;
-const GOODS_RESURRECTION: u32 = 0x4000_07D0;
+pub(crate) const GOODS_RESURRECTION_ID: u32 = 2000;
+const GOODS_RESURRECTION: u32 = 0x4000_0000 | GOODS_RESURRECTION_ID;
+const REPAIR_MIN_IN_WORLD: Duration = Duration::from_secs(2);
+const REPAIR_CHECK_INTERVAL_MS: u64 = 2_000;
+static RESURRECTION_CHECKED_THIS_LOAD: AtomicBool = AtomicBool::new(false);
+static LAST_REPAIR_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Resets per-load self-repair state on area load / player re-creation.
+pub fn on_loading() {
+    RESURRECTION_CHECKED_THIS_LOAD.store(false, Ordering::Release);
+    LAST_REPAIR_CHECK_MS.store(0, Ordering::Release);
+}
+
+/// Pure predicate for self-repairing a post-prologue save missing `goods 2000` (Resurrection).
+/// Never fires during the Ashina Reservoir prologue (`!post_prologue`), inside Reflections /
+/// Gauntlets (`in_remnant`), during a boss fight or spectate, when menus/talks/loads block
+/// rewards, when inventory is unreadable (`None`), or when `goods 2000` is already owned.
+pub(crate) fn should_repair_resurrection_skill(
+    post_prologue: bool,
+    owns_resurrection: Option<bool>,
+    already_checked: bool,
+    in_remnant: bool,
+    in_boss: bool,
+    spectating: bool,
+    safe_for_reward: bool,
+) -> bool {
+    !already_checked
+        && post_prologue
+        && !in_remnant
+        && !in_boss
+        && !spectating
+        && safe_for_reward
+        && owns_resurrection == Some(false)
+}
 /// A frame gap above this is a load (the lock is reset by the respawn, not by a kill).
 const MAX_GAP: Duration = Duration::from_millis(1500);
 /// Our own rest clears the lock with SpEffect 100; the rest is mirrored to everyone anyway.
@@ -440,5 +473,68 @@ mod tests {
         assert!(should_apply(true, 100.0));
         assert!(!should_apply(true, 0.0));
         assert!(!should_apply(false, 100.0));
+    }
+
+    #[test]
+    fn repair_resurrection_skill_only_when_post_prologue_missing_and_safe() {
+        assert!(should_repair_resurrection_skill(true, Some(false), false, false, false, false, true));
+        assert!(!should_repair_resurrection_skill(false, Some(false), false, false, false, false, true));
+        assert!(!should_repair_resurrection_skill(true, Some(true), false, false, false, false, true));
+        assert!(!should_repair_resurrection_skill(true, None, false, false, false, false, true));
+        assert!(!should_repair_resurrection_skill(true, Some(false), true, false, false, false, true));
+        assert!(!should_repair_resurrection_skill(true, Some(false), false, true, false, false, true));
+        assert!(!should_repair_resurrection_skill(true, Some(false), false, false, true, false, true));
+        assert!(!should_repair_resurrection_skill(true, Some(false), false, false, false, true, true));
+        assert!(!should_repair_resurrection_skill(true, Some(false), false, false, false, false, false));
+    }
+}
+
+/// Frame task (solo and co-op): restores `goods 2000` (Resurrection) once per load on any
+/// post-prologue save that lost it, e.g. from earlier co-op flag desync.
+pub fn repair_tick(in_world_for: Duration) {
+    if RESURRECTION_CHECKED_THIS_LOAD.load(Ordering::Acquire) || in_world_for < REPAIR_MIN_IN_WORLD {
+        return;
+    }
+    let now_ms = game::now_ms();
+    let prev = LAST_REPAIR_CHECK_MS.load(Ordering::Acquire);
+    if prev != 0 && now_ms.saturating_sub(prev) < REPAIR_CHECK_INTERVAL_MS {
+        return;
+    }
+    LAST_REPAIR_CHECK_MS.store(now_ms, Ordering::Release);
+    let in_remnant = game::remnant();
+    let in_boss = game::boss_state().is_some();
+    let spectating = crate::bossrules::spectating();
+    let safe = game::safe_for_reward(in_world_for).is_ok();
+    let Some(fm) = crate::world::real_world_flag_man() else { return };
+    let owns = crate::keyitems::owns_goods(GOODS_RESURRECTION_ID);
+    if owns == Some(true) {
+        RESURRECTION_CHECKED_THIS_LOAD.store(true, Ordering::Release);
+        return;
+    }
+    if owns.is_none() {
+        return;
+    }
+    let post_prologue = crate::world::any_idol_unlocked(fm);
+    if !should_repair_resurrection_skill(post_prologue, owns, false, in_remnant, in_boss, spectating, safe) {
+        return;
+    }
+    let ok = crate::keyitems::grant_entries(&[[GOODS_RESURRECTION, 1, u32::MAX, 0]]);
+    if !ok {
+        log::line("resurrect: missing Resurrection ability (goods 2000), waiting for MapItemMan");
+        return;
+    }
+    RESURRECTION_CHECKED_THIS_LOAD.store(true, Ordering::Release);
+    let after = crate::keyitems::owns_goods(GOODS_RESURRECTION_ID);
+    crate::bossrules::refresh_resurrect_now();
+    log::line(&format!(
+        "resurrect: repaired missing Resurrection ability (goods 2000) for post-prologue save (owned_after={after:?}); {}",
+        nodes_text()
+    ));
+    if after == Some(true) {
+        crate::dialog::game_notice(
+            "Restored missing Resurrection ability.".into(),
+            crate::dialog::Importance::Important,
+            8,
+        );
     }
 }

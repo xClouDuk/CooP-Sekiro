@@ -803,14 +803,24 @@ fn info_of(full: u32) -> Option<GoodsInfo> {
     (full >> 28 == CAT_GOODS).then(|| goods_info(full & 0x0FFF_FFFF)).flatten()
 }
 
+/// Mandatory core story unlocks that must not be blocked by the per-player skill filter
+/// (`goods 2000` = Resurrection ability). Skill-tree skills and combat arts stay per-player.
+pub(crate) fn is_core_story_unlock_goods(goods_id: u32) -> bool {
+    goods_id == crate::resurrect::GOODS_RESURRECTION_ID
+}
+
 fn is_skill_or_unlock_item(full: u32) -> bool {
     if full >> 28 != CAT_GOODS {
+        return false;
+    }
+    let gid = full & 0x0FFF_FFFF;
+    if is_core_story_unlock_goods(gid) {
         return false;
     }
     let Ok(repo) = (unsafe { SoloParamRepository::instance() }) else {
         return false;
     };
-    let Some(row) = (unsafe { goods_file(repo).and_then(|f| f.get_row_by_id::<EQUIP_PARAM_GOODS_ST>(full & 0x0FFF_FFFF)) }) else {
+    let Some(row) = (unsafe { goods_file(repo).and_then(|f| f.get_row_by_id::<EQUIP_PARAM_GOODS_ST>(gid)) }) else {
         return false;
     };
     crate::world::is_skill_or_unlock_goods(row.goods_type(), row.action_unlock_param_id())
@@ -1152,7 +1162,8 @@ fn build_index() -> Option<KeyIndex> {
         if row.is_consume()
             || row.max_num() > 1
             || items::is_coop_goods(id)
-            || crate::world::is_skill_or_unlock_goods(row.goods_type(), row.action_unlock_param_id())
+            || (!is_core_story_unlock_goods(id)
+                && crate::world::is_skill_or_unlock_goods(row.goods_type(), row.action_unlock_param_id()))
             || keys.len() >= MAX_KEYS
         {
             continue;
@@ -1277,7 +1288,10 @@ fn build_lot_index() -> Option<LotIndex> {
     let skill_unlock_goods: HashSet<u32> = goods_file(repo)
         .map(|g| {
             unsafe { g.rows::<EQUIP_PARAM_GOODS_ST>() }
-                .filter(|(_, row)| crate::world::is_skill_or_unlock_goods(row.goods_type(), row.action_unlock_param_id()))
+                .filter(|&(id, row)| {
+                    !is_core_story_unlock_goods(id)
+                        && crate::world::is_skill_or_unlock_goods(row.goods_type(), row.action_unlock_param_id())
+                })
                 .map(|(id, _)| id)
                 .collect()
         })
@@ -2537,6 +2551,16 @@ mod tests {
         assert!(!boss_key_catchup_eligible(0, false, false, false, true, false));
         assert!(!boss_key_catchup_eligible(0, false, false, false, false, true));
         assert!(boss_key_catchup_eligible(0, false, false, false, false, false));
+    }
+
+    #[test]
+    fn core_story_unlock_allows_resurrection_goods_only() {
+        assert!(is_core_story_unlock_goods(2000));
+        assert!(!is_core_story_unlock_goods(5000));
+        assert!(!is_core_story_unlock_goods(3500));
+        assert!(!is_core_story_unlock_goods(1110));
+        assert!(!is_core_story_unlock_goods(1100));
+        assert!(script_grant_entry_allowed(Share::Always, false, false));
     }
 }
 

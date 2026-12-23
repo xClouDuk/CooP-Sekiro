@@ -1307,6 +1307,7 @@ const ANY_TYPES: [(u8, u32); 6] = [(T_DAMAGE, 0xD0), (T_HIT2, 0x80), (52, 0x68),
 // ---------------------------------------------------------------------------
 
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HOOK_IN: [AtomicBool; HOOKS] = [const { AtomicBool::new(false) }; HOOKS];
 /// A check failed (bytes, memory): the mode stays off for this run.
 static BROKEN: AtomicBool = AtomicBool::new(false);
 static TRAMP: [AtomicUsize; HOOKS] = [const { AtomicUsize::new(0) }; HOOKS];
@@ -1669,9 +1670,15 @@ fn serve(t: u32, buf: *mut u8, cap: u32) -> i32 {
     if (buf as usize) < 0x10000 || t as usize >= TYPES {
         return 0;
     }
-    let Ok(mut g) = INBOX.try_lock() else { return 0 };
-    let Some(q) = g.get_mut(t as usize) else { return 0 };
-    while let Some((origin, mut p)) = q.pop_front() {
+    loop {
+        // Hold INBOX only long enough to pop one packet; all mapping, bossaggro,
+        // THROWS, and logging work runs unlocked so detour threads never stall push_in.
+        let (origin, mut p) = {
+            let Ok(mut g) = INBOX.try_lock() else { return 0 };
+            let Some(q) = g.get_mut(t as usize) else { return 0 };
+            let Some(item) = q.pop_front() else { return 0 };
+            item
+        };
         if !allow_packet_route(t) {
             continue;
         }
@@ -1728,7 +1735,6 @@ fn serve(t: u32, buf: *mut u8, cap: u32) -> i32 {
         }
         return p.len() as i32;
     }
-    0
 }
 
 // --- Stealth ownership claims (IMPLEMENTATION-NOTES §27) ---------------------------
@@ -2073,9 +2079,15 @@ type RecvHostFn = extern "C" fn(usize, u32, *mut u8, u32) -> i32;
 type AnyFn = extern "C" fn(usize, *mut u8) -> u8;
 type AnyCapFn = extern "C" fn(usize, *mut u8, u32) -> u8;
 
-/// The original of hook `h`. `install_detour` writes the jump before it returns the
-/// trampoline, so a game thread can arrive here a moment before we stored it: wait.
+/// The original of hook `h`. `hook::install_detour_into` publishes `TRAMP[h]` with Release
+/// ordering before patching the entry jump, so this Acquire load is immediately non-zero.
 fn tramp(h: usize) -> usize {
+    let t = TRAMP[h].load(Ordering::Acquire);
+    debug_assert!(t != 0, "detour entered before trampoline published for hook {h}");
+    if t != 0 {
+        return t;
+    }
+    // Defensive fallback if somehow entered early.
     loop {
         let t = TRAMP[h].load(Ordering::Acquire);
         if t != 0 {
@@ -2296,31 +2308,57 @@ fn wrap_mask() -> u8 {
     m
 }
 
-/// All ten entry hooks, or none: every prologue is checked before the first write.
-fn install_hooks() -> Result<(), String> {
+/// All eleven entry hooks, or none: every uninstalled prologue is checked before writing.
+/// Returns `Err((true, why))` when a site was transiently `Busy` (already-installed hooks stay
+/// in as pass-through with `HOOK_IN` set so the next retry skips them and finishes cleanly),
+/// and `Err((false, why))` on a hard failure (rolling back hooks installed in this attempt
+/// without clearing their `TRAMP` slots in case a game thread is still inside one).
+fn install_hooks() -> Result<(), (bool, String)> {
     if HOOKS_INSTALLED.load(Ordering::Acquire) {
         return Ok(());
     }
-    for d in &HOOK_DEFS {
-        let found = bytes_at(d.rva, d.prologue.len()).ok_or_else(|| format!("{} unreadable", d.name))?;
+    for (i, d) in HOOK_DEFS.iter().enumerate() {
+        if HOOK_IN[i].load(Ordering::Acquire) {
+            continue;
+        }
+        let found = bytes_at(d.rva, d.prologue.len()).ok_or_else(|| (false, format!("{} unreadable", d.name)))?;
         if found != d.prologue {
-            return Err(format!(
-                "{} has {found:02x?}, expected {:02x?} (observe hooks on? set observe = 0)",
-                d.name, d.prologue
+            return Err((
+                false,
+                format!("{} has {found:02x?}, expected {:02x?} (observe hooks on? set observe = 0)", d.name, d.prologue),
             ));
         }
     }
     let fns = detour_fns();
-    let mut ok = 0;
+    let base = module_base();
+    let mut ok = HOOK_IN.iter().filter(|f| f.load(Ordering::Acquire)).count();
+    let mut newly_installed: Vec<usize> = Vec::new();
     for (i, d) in HOOK_DEFS.iter().enumerate() {
-        match hook::install_detour(d.rva, d.prologue, fns[i], d.name) {
-            Some(t) => {
-                TRAMP[i].store(t, Ordering::Release);
+        if HOOK_IN[i].load(Ordering::Acquire) {
+            continue;
+        }
+        match hook::install_detour_into(d.rva, d.prologue, fns[i], &TRAMP[i], d.name) {
+            Ok(_) => {
+                HOOK_IN[i].store(true, Ordering::Release);
+                newly_installed.push(i);
                 ok += 1;
             }
-            None => {
-                // The earlier ones stay in, as pass-through (ROUTE is false).
-                return Err(format!("{} could not be hooked ({ok}/{HOOKS} in)", d.name));
+            Err(hook::DetourError::Busy) => {
+                return Err((true, format!("{} site busy ({ok}/{HOOKS} in)", d.name)));
+            }
+            Err(hook::DetourError::Other) => {
+                // Best-effort rollback of hooks written during this attempt (threads suspended).
+                // Never clear TRAMP[j] to 0 once patched: an in-flight thread may still use it.
+                for j in newly_installed.into_iter().rev() {
+                    let hd = &HOOK_DEFS[j];
+                    if let Some(cur) = bytes_at(hd.rva, hd.prologue.len())
+                        && cur.first() == Some(&0xE9)
+                        && write_frozen(&[(base + hd.rva, &cur[..], hd.prologue)]).is_ok()
+                    {
+                        HOOK_IN[j].store(false, Ordering::Release);
+                    }
+                }
+                return Err((false, format!("{} could not be hooked ({ok}/{HOOKS} in)", d.name)));
             }
         }
     }
@@ -2334,7 +2372,7 @@ fn install_hooks() -> Result<(), String> {
     if DEATHBLOW_LOCK && !dblock::install() {
         log::line("nsession: throw gate hook not installed: the deathblow lock only settles collisions");
     }
-    log::line(&format!("nsession: hooks {ok}/{HOOKS} installed (5 send/recv + 5 any-member), pass-through until engaged"));
+    log::line(&format!("nsession: hooks {ok}/{HOOKS} installed (5 send/recv + 6 any-member), pass-through until engaged"));
     Ok(())
 }
 
@@ -2342,11 +2380,17 @@ fn install_hooks() -> Result<(), String> {
 /// at the title screen (no game thread is inside them yet), as pass-through. With the
 /// setting switched on later they go in on the first engagement instead.
 pub fn install_at_start() {
-    if let Err(e) = install_hooks() {
-        BROKEN.store(true, Ordering::Release);
-        log::line(&format!("nsession: hook check failed at start: {e}; native session OFF for this run"));
-        unavailable(&format!("hook check failed: {e}"));
-        return;
+    match install_hooks() {
+        Ok(()) => {}
+        Err((true, e)) => {
+            log::line(&format!("nsession: hook install postponed at start (busy): {e}; will retry on engage"));
+        }
+        Err((false, e)) => {
+            BROKEN.store(true, Ordering::Release);
+            log::line(&format!("nsession: hook check failed at start: {e}; native session OFF for this run"));
+            unavailable(&format!("hook check failed: {e}"));
+            return;
+        }
     }
     // The fake session page too, from the near arena while it is fresh.
     if fake_page().is_none() {
@@ -2462,8 +2506,9 @@ fn apply_patches(plan: Vec<Applied>) -> Result<Vec<Applied>, (bool, String)> {
     }
 }
 
-/// Restores every patch (threads suspended; falls back to plain writes if a thread
-/// keeps sitting in a target). A site that no longer holds our bytes is logged and left.
+/// Restores every patch with game threads suspended. If the all-at-once frozen pass fails,
+/// retries each patch individually with bounded frozen passes instead of ever falling back to
+/// unsuspended writes while a thread may be executing inside the target site.
 fn restore_patches(done: &mut Vec<Applied>) {
     if done.is_empty() {
         return;
@@ -2473,16 +2518,40 @@ fn restore_patches(done: &mut Vec<Applied>) {
     let items: Vec<(usize, &[u8], &[u8])> = done.iter().map(|p| (base + p.rva, &p.new[..], &p.orig[..])).collect();
     let frozen = write_frozen(&items);
     let mut ok = n;
-    if frozen.is_err() {
-        log::line(&format!("nsession: frozen restore failed ({frozen:?}), restoring one by one"));
+    if let Err(e) = frozen {
+        log::line(&format!("nsession: frozen restore failed ({e:?}), restoring one by one (threads suspended)"));
         ok = 0;
-        for p in done.iter().rev() {
-            if hook::patch_code(p.rva, &p.new, &p.orig, p.name) {
-                ok += 1;
-            } else {
-                // Someone else changed the bytes: never touch the mode again this run.
-                BROKEN.store(true, Ordering::Release);
-                log::line(&format!("nsession: WARNING {} at rva {:#x} could not be restored", p.name, p.rva));
+        let mut pending = std::mem::take(done);
+        pending.reverse();
+        const RESTORE_ROUNDS: u32 = 5;
+        for round in 0..RESTORE_ROUNDS {
+            let mut still_busy = Vec::new();
+            for p in pending {
+                match write_frozen(&[(base + p.rva, &p.new[..], &p.orig[..])]) {
+                    Ok(()) => ok += 1,
+                    Err(freeze::Error::Busy(_)) => still_busy.push(p),
+                    Err(err) => {
+                        // Someone else changed the bytes or VirtualProtect failed: never touch the mode again this run.
+                        BROKEN.store(true, Ordering::Release);
+                        log::line(&format!("nsession: WARNING {} at rva {:#x} could not be restored ({err:?})", p.name, p.rva));
+                    }
+                }
+            }
+            pending = still_busy;
+            if pending.is_empty() {
+                break;
+            }
+            if round + 1 < RESTORE_ROUNDS {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        if !pending.is_empty() {
+            BROKEN.store(true, Ordering::Release);
+            for p in pending {
+                log::line(&format!(
+                    "nsession: WARNING {} at rva {:#x} stayed busy during frozen restore; left untouched to avoid overwriting live code",
+                    p.name, p.rva
+                ));
             }
         }
     }
@@ -3381,13 +3450,7 @@ pub(crate) mod ownfill {
             return true;
         }
         let d: extern "C" fn(usize, u16) -> u8 = detour;
-        match hook::install_detour(OWNED_HERE_RVA, &OWNED_HERE_PROLOGUE, d as usize, "IsOwnedHere (0xA4A650)") {
-            Some(t) => {
-                TRAMP.store(t, Ordering::Release);
-                true
-            }
-            None => false,
-        }
+        hook::install_detour_into(OWNED_HERE_RVA, &OWNED_HERE_PROLOGUE, d as usize, &TRAMP, "IsOwnedHere (0xA4A650)").is_ok()
     }
 
     /// The distance a player competes with: the host's counts `TIE_M` less (the 7.4 "host
@@ -4534,13 +4597,7 @@ pub(crate) mod dblock {
             return true;
         }
         let d: extern "C" fn(usize, usize, usize) -> u64 = gate;
-        match hook::install_detour(GATE_RVA, &GATE_PROLOGUE, d as usize, "throw defender gate (0xBE3810)") {
-            Some(t) => {
-                TRAMP.store(t, Ordering::Release);
-                true
-            }
-            None => false,
-        }
+        hook::install_detour_into(GATE_RVA, &GATE_PROLOGUE, d as usize, &TRAMP, "throw defender gate (0xBE3810)").is_ok()
     }
 
     /// True when an incoming remote throw targets the Great Serpent (`c5010`), which stays
@@ -5727,9 +5784,24 @@ impl Engine {
     }
 
     fn engage(&mut self, l: &mut Link, f: &Frame, pgen: u32, theirs: &[Pair]) {
-        if let Err(e) = install_hooks() {
-            self.broke(l, "hook check", &e);
-            return;
+        match install_hooks() {
+            Ok(()) => {}
+            Err((true, e)) => {
+                l.busy_frames += 1;
+                if l.busy_frames == 1 || l.busy_frames.is_multiple_of(60) {
+                    log::line(&format!("nsession: hook install postponed: {e} (try {})", l.busy_frames));
+                }
+                if l.busy_frames >= 600 {
+                    l.busy_frames = 0;
+                    l.failed_attempt = true;
+                    self.disengage(l, "hook sites stayed busy", Reason::Other, true, false);
+                }
+                return;
+            }
+            Err((false, e)) => {
+                self.broke(l, "hook check", &e);
+                return;
+            }
         }
         let first = !self.any_engaged();
         if l.stage >= 2 && self.applied.is_empty() {

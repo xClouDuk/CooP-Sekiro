@@ -430,7 +430,7 @@ pub fn on_damage_packet(t: u8, data: &[u8], now_ms: u64) {
     if !is_active_boss {
         return;
     }
-    if let Ok(mut st) = STATE.lock() {
+    if let Ok(mut st) = STATE.try_lock() {
         st.dps_mut(victim, now_ms).record_packet(slot, hp_dmg, post_dmg, now_ms);
     }
 }

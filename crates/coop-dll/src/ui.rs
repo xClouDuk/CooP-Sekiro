@@ -280,7 +280,18 @@ fn post(f: impl FnOnce(&mut Commands)) {
 /// (with bounded `ForceDead` fallback) in `kill_boss_for_emevd` / phase-2 catch-up, broadcasting
 /// `EV_BOSS(1, new)` on `GaugeSwitch`, and allowing local ComAI takeover when a peer is already
 /// in a later phase.
-pub const MOD_VERSION: &str = "1.4.4-beta";
+/// 1.4.4.1-beta: Hardened freeze-write patching and native-session hook/inbox concurrency:
+/// rolled back partial `VirtualProtect` writes inside `hook::freeze::write_all_timed`; removed
+/// the stale TID cache in `is_game_thread` so reused Windows TIDs cannot skip suspending a game
+/// thread; replaced `restore_patches`'s unsuspended `patch_code` fallback with bounded per-item
+/// frozen retries; published detour trampolines (`install_detour_into`) before patching the entry
+/// jump and made `nsession::install_hooks` retryable on transient `Busy` (with rollback on hard
+/// failure); shrank the `INBOX` lock scope in `nsession::serve` to a single `pop_front()` and
+/// switched `bossaggro::on_damage_packet` to `try_lock`. Also fixed clients losing their
+/// Resurrection ability (`goods 2000`): added automatic post-prologue self-repair in
+/// `resurrect::repair_tick` (gated on `world::any_idol_unlocked` and bank 0) and stopped
+/// excluding `goods 2000` in `keyitems` Doctor, Reconcile, and script-grant filters.
+pub const MOD_VERSION: &str = "1.4.4.1-beta";
 
 const YELLOW: [f32; 4] = [1.0, 0.85, 0.3, 1.0];
 /// Nameplate: full opacity up to this distance, then slowly lighter.

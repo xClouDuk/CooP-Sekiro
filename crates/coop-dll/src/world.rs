@@ -2646,6 +2646,18 @@ pub(crate) fn real_world_flag_man() -> Option<usize> {
     flag_man()
 }
 
+/// Dilapidated Temple Sculptor's Idol unlock flag (unreachable during the Ashina Reservoir prologue).
+pub(crate) const TEMPLE_IDOL_FLAG: u32 = 11_100_000;
+
+/// True once the player is past the Ashina Reservoir prologue (Dilapidated Temple idol
+/// `11100000` or any Sculptor's Idol in `BonfireWarpParam` is unlocked in `fm`).
+pub(crate) fn any_idol_unlocked(fm: usize) -> bool {
+    if get_flag(fm, TEMPLE_IDOL_FLAG) {
+        return true;
+    }
+    idol_flags().is_some_and(|flags| flags.iter().any(|&id| get_flag(fm, id)))
+}
+
 /// One flag of the active bank (`0x6C3E60`). `fm` from `real_world_flag_man`.
 pub(crate) fn get_flag(fm: usize, id: u32) -> bool {
     let get: extern "C" fn(usize, u32, bool) -> bool = unsafe { std::mem::transmute(base() + GET_EVENT_FLAG_RVA) };

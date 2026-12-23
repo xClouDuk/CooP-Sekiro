@@ -801,8 +801,30 @@ const DETOUR_DATA: usize = 0x1000;
 /// `detour` must be an `extern "C" fn` with the original's argument registers;
 /// it calls the original through the returned trampoline address. The site
 /// gets a 5-byte `jmp rel32` to a near stub, the rest of the prologue is int3.
+/// Failure mode for `install_detour_into`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetourError {
+    /// A game thread stayed inside the target prologue; safe to retry later.
+    Busy,
+    /// Prologue mismatch, out of near memory, or API failure.
+    Other,
+}
+
 pub fn install_detour(rva: usize, expected_prologue: &[u8], detour: usize, name: &str) -> Option<usize> {
-    install_detour_inner(rva, expected_prologue, detour, name, false)
+    install_detour_inner(rva, expected_prologue, detour, name, false, None).ok()
+}
+
+/// Like `install_detour`, but stores the trampoline address into `slot` (with Release ordering)
+/// **before** patching the entry jump so no game thread entering the detour can ever observe `0`.
+/// If patching fails, `slot` is cleared back to `0` (safe because the jump was never written).
+pub fn install_detour_into(
+    rva: usize,
+    expected_prologue: &[u8],
+    detour: usize,
+    slot: &std::sync::atomic::AtomicUsize,
+    name: &str,
+) -> Result<usize, DetourError> {
+    install_detour_inner(rva, expected_prologue, detour, name, false, Some(slot))
 }
 
 /// `install_detour` for a function with at most two arguments: the stub also copies the
@@ -810,24 +832,31 @@ pub fn install_detour(rva: usize, expected_prologue: &[u8], detour: usize, name:
 /// the race of `detour_caller` (one slot shared by every thread). `r8` is volatile across a
 /// call and no argument of the original, so setting it at the entry changes nothing else.
 pub fn install_detour_caller_r8(rva: usize, expected_prologue: &[u8], detour: usize, name: &str) -> Option<usize> {
-    install_detour_inner(rva, expected_prologue, detour, name, true)
+    install_detour_inner(rva, expected_prologue, detour, name, true, None).ok()
 }
 
-fn install_detour_inner(rva: usize, expected_prologue: &[u8], detour: usize, name: &str, caller_r8: bool) -> Option<usize> {
+fn install_detour_inner(
+    rva: usize,
+    expected_prologue: &[u8],
+    detour: usize,
+    name: &str,
+    caller_r8: bool,
+    slot: Option<&std::sync::atomic::AtomicUsize>,
+) -> Result<usize, DetourError> {
     let len = expected_prologue.len();
     if !(5..=32).contains(&len) {
         log::line(&format!("hook: {name} prologue length {len} is not usable, not hooking"));
-        return None;
+        return Err(DetourError::Other);
     }
     let site = crate::game::module_base() + rva;
     let found: Vec<u8> = (0..len).filter_map(|i| crate::game::read::<u8>(site + i)).collect();
     if found != expected_prologue {
         log::line(&format!("hook: {name} at {site:#x} has unexpected bytes {found:02x?}, not hooking"));
-        return None;
+        return Err(DetourError::Other);
     }
     let Some(page) = alloc_near(site) else {
         log::line(&format!("hook: no memory near the module for {name}"));
-        return None;
+        return Err(DetourError::Other);
     };
     let mut tramp: Vec<u8> = Vec::with_capacity(len + 14);
     tramp.extend_from_slice(expected_prologue);
@@ -851,13 +880,24 @@ fn install_detour_inner(rva: usize, expected_prologue: &[u8], detour: usize, nam
         std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + DETOUR_STUB) as *mut u8, stub.len());
         FlushInstructionCache(GetCurrentProcess(), page as *const c_void, DETOUR_STUB + stub.len());
     }
+    // Publish the trampoline before writing the jump so any thread entering the detour sees it.
+    if let Some(s) = slot {
+        s.store(page, std::sync::atomic::Ordering::Release);
+    }
     // Game threads may already run this function: write with them suspended.
-    if !patch_jmp_frozen(site, page + DETOUR_STUB, len) {
+    if let Err(err) = patch_jmp_frozen_res(site, page + DETOUR_STUB, len) {
+        if let Some(s) = slot {
+            s.store(0, std::sync::atomic::Ordering::Release);
+        }
         log::line(&format!("hook: {name} at {site:#x} patch failed"));
-        return None;
+        return Err(if matches!(err, freeze::Error::Busy(_)) {
+            DetourError::Busy
+        } else {
+            DetourError::Other
+        });
     }
     log::line(&format!("hook: {name} at {site:#x} detoured (trampoline {page:#x}, {len} bytes relocated)"));
-    Some(page)
+    Ok(page)
 }
 
 /// The return address of the last call that went through the detour whose
@@ -875,15 +915,7 @@ pub fn detour_caller(trampoline: usize) -> usize {
 /// no game thread can be executing a byte we change. Nothing in here allocates or logs
 /// while the threads are stopped (one of them may hold the heap lock).
 pub mod freeze {
-    use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::{Mutex, OnceLock};
-
-    static THREAD_IS_GAME: OnceLock<Mutex<HashMap<u32, bool>>> = OnceLock::new();
-
-    fn thread_cache() -> &'static Mutex<HashMap<u32, bool>> {
-        THREAD_IS_GAME.get_or_init(|| Mutex::new(HashMap::new()))
-    }
 
     fn exe_image_range() -> Option<(usize, usize)> {
         let base = crate::game::module_base();
@@ -910,27 +942,23 @@ pub mod freeze {
         (size > 0).then_some((base, base.saturating_add(size)))
     }
 
-    fn is_game_thread(tid: u32, exe_range: Option<(usize, usize)>, skip_non_game: bool) -> bool {
-        if !skip_non_game {
-            return true;
-        }
-        if let Some(&cached) = thread_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&tid) {
-            return cached;
-        }
-        let addr = thread_start_address(tid);
-        let is_game = if addr == 0 {
+    pub(crate) fn classify_thread_start(addr: usize, exe_range: Option<(usize, usize)>) -> bool {
+        if addr == 0 {
             true
         } else if let Some((base, end)) = exe_range {
             addr >= base && addr < end
         } else {
             !is_driver_module(&module_name(addr))
-        };
-        let mut cache = thread_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() >= 1024 {
-            cache.clear();
         }
-        cache.insert(tid, is_game);
-        is_game
+    }
+
+    fn is_game_thread(tid: u32, exe_range: Option<(usize, usize)>, skip_non_game: bool) -> bool {
+        if !skip_non_game {
+            return true;
+        }
+        // Query live start address on every freeze (no TID cache): Windows reuses TIDs
+        // after a thread exits, so caching tid -> bool could skip a new game thread.
+        classify_thread_start(thread_start_address(tid), exe_range)
     }
 
     #[link(name = "kernel32")]
@@ -1208,6 +1236,7 @@ pub mod freeze {
             }
         }
         if result.is_ok() {
+            let mut written = 0usize;
             for (a, _, new) in items {
                 let mut prot = 0u32;
                 unsafe {
@@ -1218,9 +1247,25 @@ pub mod freeze {
                     std::ptr::copy_nonoverlapping(new.as_ptr(), *a as *mut u8, new.len());
                     VirtualProtect(*a as *mut c_void, new.len(), prot, &mut prot);
                 }
+                written += 1;
             }
-            unsafe {
-                FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0);
+            if result.is_err() && written > 0 {
+                // Roll back already-written sites in reverse while threads remain suspended
+                // so a partial VirtualProtect failure truly leaves nothing written.
+                for (a, old, _) in items[..written].iter().rev() {
+                    let mut prot = 0u32;
+                    unsafe {
+                        if VirtualProtect(*a as *mut c_void, old.len(), PAGE_EXECUTE_READWRITE, &mut prot) != 0 {
+                            std::ptr::copy_nonoverlapping(old.as_ptr(), *a as *mut u8, old.len());
+                            VirtualProtect(*a as *mut c_void, old.len(), prot, &mut prot);
+                        }
+                    }
+                }
+            }
+            if written > 0 {
+                unsafe {
+                    FlushInstructionCache(GetCurrentProcess(), std::ptr::null(), 0);
+                }
             }
         }
         for &(h, _) in &held {
@@ -1291,27 +1336,27 @@ pub fn write_frozen_budget(items: &[(usize, &[u8], &[u8])], budget_ms: u64) -> R
 /// `patch_jmp_pub` with every other thread suspended and none inside the prologue
 /// (icons review #2: a loader thread paused inside a 9-byte prologue would resume into
 /// the rel32 / int3 bytes). False if the bytes changed or a thread stayed inside.
-fn patch_jmp_frozen(site: usize, to: usize, len: usize) -> bool {
-    let Some(rel) = rel32(site + 5, to) else { return false };
+fn patch_jmp_frozen_res(site: usize, to: usize, len: usize) -> Result<(), freeze::Error> {
+    let Some(rel) = rel32(site + 5, to) else { return Err(freeze::Error::Api("rel32")) };
     let mut new = vec![0xCCu8; len];
     new[0] = 0xE9;
     new[1..5].copy_from_slice(&rel);
     let mut old = vec![0u8; len];
     if !crate::game::read_bytes(site, &mut old) {
-        return false;
+        return Err(freeze::Error::Api("read_bytes"));
     }
     match write_frozen(&[(site, &old, &new)]) {
-        Ok(()) => true,
+        Ok(()) => Ok(()),
         Err(e) => {
             log::line(&format!("hook: frozen write at {site:#x} failed: {e:?}"));
-            false
+            Err(e)
         }
     }
 }
 
 #[cfg(test)]
 mod freeze_skip_tests {
-    use super::freeze::is_driver_module;
+    use super::freeze::{classify_thread_start, is_driver_module};
 
     #[test]
     fn only_gpu_driver_threads_are_left_running() {
@@ -1323,5 +1368,16 @@ mod freeze_skip_tests {
         for m in ["sekiro.exe", "ntdll.dll", "kernel32.dll", "sekiro_coop.dll", "d3d11.dll", ""] {
             assert!(!is_driver_module(m), "{m}");
         }
+    }
+
+    #[test]
+    fn thread_start_classification_handles_unknown_and_exe_bounds() {
+        let exe = Some((0x1400_0000usize, 0x1450_0000usize));
+        assert!(classify_thread_start(0, exe), "unknown start must be suspended");
+        assert!(classify_thread_start(0, None), "unknown start without exe range must be suspended");
+        assert!(classify_thread_start(0x1400_0000, exe));
+        assert!(classify_thread_start(0x144F_FFFF, exe));
+        assert!(!classify_thread_start(0x1450_0000, exe));
+        assert!(!classify_thread_start(0x7FF9_1234_0000, exe));
     }
 }

@@ -547,6 +547,7 @@ impl Puppet {
             self.stuck.on_loading();
             self.itemdrop.on_loading();
             crate::talklock::on_loading();
+            crate::resurrect::on_loading();
             self.scaling.reset();
             // Own world (ownworld.rs): an armed restore is written during this loading screen.
             crate::ui::set_hud_visible(false);
@@ -563,6 +564,7 @@ impl Puppet {
             self.stuck.on_loading();
             self.itemdrop.on_loading();
             crate::talklock::on_loading();
+            crate::resurrect::on_loading();
             self.scaling.reset();
         }
         self.last_player = Some(player);
@@ -859,6 +861,8 @@ impl Puppet {
             self.after_warp();
             return;
         }
+        // Repair post-prologue saves missing goods 2000 (Resurrection), solo or co-op.
+        crate::resurrect::repair_tick(in_world_since.elapsed());
         // Own world (ownworld.rs): a joiner whose session ended gets their own world back
         // (+ the session's progress) through an idol reload: let go like after a join warp.
         crash::breadcrumb("own world");
