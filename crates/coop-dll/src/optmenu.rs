@@ -1049,6 +1049,13 @@ mod tests {
     }
 
     #[test]
+    fn ultrawide_row_defaults_on() {
+        let d = defaults();
+        let empty = std::collections::HashMap::new();
+        assert_eq!(row_from_ini(row("ultrawide"), &empty, &d), 1);
+    }
+
+    #[test]
     fn set_log_line() {
         assert_eq!(format_set("vsync", 1, Role::Host), "optmenu: set vsync = 1 (role Host)");
         assert_eq!(role_name(Role::Client), "Client");

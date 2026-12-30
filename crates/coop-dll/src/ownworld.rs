@@ -88,9 +88,9 @@ pub enum Category {
     /// boss defeat: our HandleBossDefeat (bossrules.rs), the friend's `EV_BOSS(2)`, or
     /// our boss gauge going away with the boss dead (minibosses, if they use it) [I].
     BossDefeat = 3,
-    /// Shared map flags (groups 1/2) first switched on from 2 s before to 10 s after us or
-    /// the friend playing an ObjActParam `playerAnimId` (doors, gates, levers, shortcut
-    /// ladders) [I: TimeAct id vs param id format not checked live].
+    /// Shared map flags (groups 1/2 and group 6 `k == 0` ObjAct doors) first switched on
+    /// from 2 s before to 10 s after us or the friend playing an ObjActParam `playerAnimId`
+    /// (doors, gates, levers, shortcut ladders) [I: TimeAct id vs param id format not checked live].
     ObjAct = 4,
     /// The rest of an idol's activation: shared flags (groups 0/1/2, not per-player, not
     /// the time of day) that changed, on OR off, from 3 s before to 5 s after an idol's
@@ -847,12 +847,14 @@ fn take_units(taken: &mut BTreeMap<u32, bool>, units: &[TakenUnit]) {
     }
 }
 
-/// Map flags a time window may classify: group 1/2 (`1AABBkxxx`) with a shared `k`
-/// (world.rs `should_sync`; the runtime check adds the per-player sets).
+/// Map flags a time window may classify: group 1/2 (`1AABBkxxx`) with a shared `k`,
+/// or group 6 `k == 0` (`6AABB0xxx`) ObjAct door flags (world.rs `should_sync`; the runtime
+/// check adds the per-player sets).
 fn window_eligible(id: u32) -> bool {
     let top = id / 10_000_000 % 10;
     let k = id / 1000 % 10;
-    id >= 10_000_000 && id < 30_000_000 && matches!(top, 1 | 2) && matches!(k, 0 | 1 | 4 | 5 | 6 | 7)
+    (id >= 10_000_000 && id < 30_000_000 && matches!(top, 1 | 2) && matches!(k, 0 | 1 | 4 | 5 | 6 | 7))
+        || (id >= 60_000_000 && id < 70_000_000 && top == 6 && k == 0)
 }
 
 /// Flags an idol-activation window may take (on or off): the map flags of
@@ -2591,7 +2593,10 @@ mod tests {
         assert!(!window_eligible(11_102_800), "k = 2 is local");
         assert!(!window_eligible(71_100_500), "NPC");
         assert!(!window_eligible(9_801), "global time of day");
-        assert!(!window_eligible(61_000_000), "group 6");
+        assert!(window_eligible(61_120_700), "group 6 k = 0 ObjAct door");
+        assert!(window_eligible(61_000_000), "group 6 k = 0");
+        assert!(!window_eligible(61_121_700), "group 6 k = 1");
+        assert!(!window_eligible(61_125_000), "group 6 k = 5");
     }
 
     #[test]

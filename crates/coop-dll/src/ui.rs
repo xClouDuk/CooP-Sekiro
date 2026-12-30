@@ -291,7 +291,22 @@ fn post(f: impl FnOnce(&mut Commands)) {
 /// Resurrection ability (`goods 2000`): added automatic post-prologue self-repair in
 /// `resurrect::repair_tick` (gated on `world::any_idol_unlocked` and bank 0) and stopped
 /// excluding `goods 2000` in `keyitems` Doctor, Reconcile, and script-grant filters.
-pub const MOD_VERSION: &str = "1.4.4.1-beta";
+/// 1.4.4.2-beta: Fixed previously unlocked doors (such as the Secret Passage / Isshin refight
+/// door) ending up closed and locked: allowed Group-6 `k == 0` (`6AABB0xxx`) ObjAct door flags
+/// in `ownworld::window_eligible` so MERGE restores keep them open alongside EMEVD unlock flags;
+/// stopped `world.rs` from gating `doors::keep_open` on `self.known == Some(true)` and made
+/// persistent door flags (`6AABB0xxx` and `door_flags`) always protected by `keep_open` and
+/// `ignore_friend_off` (including during `REST_QUIET`); and added automatic solo/co-op save
+/// repair (`doors::repair_tick`) to re-open locked doors when EMEVD's unlock flag is ON (plus
+/// replaying visually closed doors whose flag is ON). Also auto-hides the top-left status
+/// overlay 10 s after co-op items are granted with no state change (ignoring volatile ping
+/// updates and popping back up on disconnect/host/join/notices), and added an `Ultrawide fix`
+/// On/Off toggle in CooP Sekiro settings (On by default; scans sites read-only when off so
+/// live toggling works without restart). Also fixes clients whose Combat Art (`6207`/`6290`)
+/// or Ninjutsu (`6208`/`6291`) equipment slots stayed locked despite unlocking skills: protects
+/// `EQUIP_PARAM_WEAPON_ST::first_get_event_flag_id()` per player and adds automatic solo/co-op
+/// self-repair in `world::repair_skill_slots_tick` and `apply_dump`.
+pub const MOD_VERSION: &str = "1.4.4.2-beta";
 
 const YELLOW: [f32; 4] = [1.0, 0.85, 0.3, 1.0];
 /// Nameplate: full opacity up to this distance, then slowly lighter.
@@ -301,10 +316,76 @@ const MIN_FAR_ALPHA: f32 = 0.85;
 /// From this distance the nameplate shows "name  N m".
 const SHOW_DIST_FROM_M: f32 = 40.0;
 
+/// How long the top-left status overlay stays visible after a state change once co-op items
+/// have been granted.
+const STATUS_AUTO_HIDE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Strips volatile live ping values (e.g. `, 45 ms`, ` 45 ms`) so ping fluctuations do not
+/// reset the status overlay auto-hide timer.
+fn normalize_status_net(net: &str) -> String {
+    let mut out = String::with_capacity(net.len());
+    let mut rest = net;
+    while let Some(ms_idx) = rest.find(" ms") {
+        let before = &rest[..ms_idx];
+        let digits_start = before
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map_or(0, |i| i + 1);
+        if digits_start < ms_idx {
+            let prefix = &before[..digits_start];
+            let trimmed = prefix.strip_suffix(", ").or_else(|| prefix.strip_suffix(' ')).unwrap_or(prefix);
+            out.push_str(trimmed);
+            rest = &rest[ms_idx + 3..];
+        } else {
+            out.push_str(&rest[..ms_idx + 3]);
+            rest = &rest[ms_idx + 3..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[derive(Default)]
+struct StatusVisibility {
+    last_net_key: String,
+    last_notice: Option<String>,
+    last_items_granted: bool,
+    shown_since: Option<std::time::Instant>,
+}
+
+impl StatusVisibility {
+    fn visible(
+        &mut self,
+        items_granted: bool,
+        net: &str,
+        notice: Option<&str>,
+        now: std::time::Instant,
+    ) -> bool {
+        let net_key = normalize_status_net(net);
+        if !items_granted {
+            self.last_net_key = net_key;
+            self.last_notice = notice.map(str::to_owned);
+            self.last_items_granted = false;
+            self.shown_since = Some(now);
+            return true;
+        }
+        let changed = !self.last_items_granted
+            || net_key != self.last_net_key
+            || (notice.is_some() && notice != self.last_notice.as_deref());
+        if changed {
+            self.shown_since = Some(now);
+        }
+        self.last_net_key = net_key;
+        self.last_notice = notice.map(str::to_owned);
+        self.last_items_granted = true;
+        notice.is_some() || self.shown_since.is_some_and(|t| now.duration_since(t) < STATUS_AUTO_HIDE)
+    }
+}
+
 #[derive(Default)]
 struct Overlay {
     panel: Panel,
     drop_panel: DropPanel,
+    status_vis: StatusVisibility,
 }
 
 const PAD_DPAD_UP: u16 = 0x0001;
@@ -1938,6 +2019,14 @@ impl ImguiRenderLoop for Overlay {
         if !settings::show_status_overlay() {
             return;
         }
+        if !self.status_vis.visible(
+            crate::items::items_granted(),
+            &status.net,
+            status.notice.as_deref(),
+            std::time::Instant::now(),
+        ) {
+            return;
+        }
         ui.window("##coop-status")
             .position([10.0, 10.0], Condition::Always)
             .no_decoration()
@@ -2273,5 +2362,48 @@ mod tests {
         assert!(dot3(fwd, right).abs() < 1e-5);
         assert!(dot3(fwd, up).abs() < 1e-5);
         assert!(dot3(right, up).abs() < 1e-5);
+    }
+
+    #[test]
+    fn normalize_status_net_strips_volatile_ping() {
+        assert_eq!(
+            normalize_status_net("connected to Foo (Steam, 45 ms)"),
+            "connected to Foo (Steam)"
+        );
+        assert_eq!(
+            normalize_status_net("connected to Foo (UDP, 128 ms)"),
+            "connected to Foo (UDP)"
+        );
+        assert_eq!(
+            normalize_status_net("hosting on Steam lobby"),
+            "hosting on Steam lobby"
+        );
+        assert_eq!(normalize_status_net("ping 46 ms"), "ping");
+    }
+
+    #[test]
+    fn status_overlay_stays_during_tutorial_and_auto_hides_after_10s() {
+        let mut vis = StatusVisibility::default();
+        let t0 = std::time::Instant::now();
+        // Tutorial: always visible even after 60 s.
+        assert!(vis.visible(false, "Co-op: rest at an idol to receive the co-op items", None, t0));
+        assert!(vis.visible(
+            false,
+            "Co-op: rest at an idol to receive the co-op items",
+            None,
+            t0 + std::time::Duration::from_secs(60)
+        ));
+        // Transition to items granted pops up for 10 s.
+        assert!(vis.visible(true, "Co-op: connected to Foo (Steam, 45 ms)", None, t0 + std::time::Duration::from_secs(60)));
+        // Ping fluctuation does not reset the timer.
+        assert!(vis.visible(true, "Co-op: connected to Foo (Steam, 92 ms)", None, t0 + std::time::Duration::from_secs(69)));
+        assert!(!vis.visible(true, "Co-op: connected to Foo (Steam, 120 ms)", None, t0 + std::time::Duration::from_secs(70)));
+        // Meaningful state change (disconnect) pops it back up for another 10 s.
+        assert!(vis.visible(true, "Co-op: disconnected", None, t0 + std::time::Duration::from_secs(75)));
+        assert!(!vis.visible(true, "Co-op: disconnected", None, t0 + std::time::Duration::from_secs(85)));
+        // Notice keeps it visible while shown.
+        assert!(vis.visible(true, "Co-op: disconnected", Some("Player left"), t0 + std::time::Duration::from_secs(90)));
+        assert!(vis.visible(true, "Co-op: disconnected", None, t0 + std::time::Duration::from_secs(95)));
+        assert!(!vis.visible(true, "Co-op: disconnected", None, t0 + std::time::Duration::from_secs(100)));
     }
 }

@@ -863,6 +863,10 @@ impl Puppet {
         }
         // Repair post-prologue saves missing goods 2000 (Resurrection), solo or co-op.
         crate::resurrect::repair_tick(in_world_since.elapsed());
+        // Repair previously unlocked doors toggled closed (solo or co-op).
+        crate::doors::repair_tick(in_world_since.elapsed());
+        // Repair locked Combat Art / Ninjutsu equipment slots when skills are owned (solo or co-op).
+        crate::world::repair_skill_slots_tick(in_world_since.elapsed());
         // Own world (ownworld.rs): a joiner whose session ended gets their own world back
         // (+ the session's progress) through an idol reload: let go like after a join warp.
         crash::breadcrumb("own world");

@@ -718,7 +718,7 @@ impl World {
                             // Doors (doors.rs): our own ObjAct toggles the door flag, so
                             // opening a door the friend already opened (flag on, our
                             // object still closed) would switch it off for both.
-                            } else if !on && self.known.get(&id) == Some(&true) && crate::doors::keep_open(id) {
+                            } else if !on && crate::doors::keep_open(id, self.known.get(&id) == Some(&true)) {
                                 self.write_quiet(id, true);
                             } else {
                                 // NPC talk flags (npcintro.rs): tagged, or kept here while we
@@ -1652,6 +1652,7 @@ impl World {
             log::line(&format!("world: kept {} of our own item flags across the join snapshot", keep_items.len()));
         }
         let _ = repair_corrupted_shop_stock_flags(fm);
+        let _ = repair_skill_slot_flags(fm);
         self.resolved_per_player = None;
         // Our hook never saw these writes, and `known` described our old
         // flags: start the change sync from scratch.
@@ -1906,6 +1907,16 @@ fn item_flags() -> Option<&'static std::collections::HashSet<u32>> {
             k += 1;
         }
     }
+    let mut skill_weapons = 0;
+    for wep_file in files(sekiro::param::EQUIP_PARAM_WEAPON_ST::NAME) {
+        let mut k = 0;
+        while let Some(r) = unsafe { wep_file.get_row_by_index::<sekiro::param::EQUIP_PARAM_WEAPON_ST>(k) } {
+            if r.first_get_event_flag_id() > 0 && set.insert(r.first_get_event_flag_id() as u32) {
+                skill_weapons += 1;
+            }
+            k += 1;
+        }
+    }
     // Tutorial pop-ups (MenuTutorialParam begin/end flags): per player, so each player
     // sees a tutorial only where they trigger it themselves (live 2026-10-23: both players
     // got every pop-up).
@@ -1925,7 +1936,7 @@ fn item_flags() -> Option<&'static std::collections::HashSet<u32>> {
         return None;
     }
     log::line(&format!(
-        "world: {} item/shop/skill/tutorial flags are per player ({lots} item lots, {shop_row_count} shop rows / {shop_flag_count} shop flag bits, {skills} skill flags, {skill_goods} skill/unlock goods flags, {tutorials} tutorial flags)",
+        "world: {} item/shop/skill/tutorial flags are per player ({lots} item lots, {shop_row_count} shop rows / {shop_flag_count} shop flag bits, {skills} skill flags, {skill_goods} skill/unlock goods flags, {skill_weapons} weapon first-get flags, {tutorials} tutorial flags)",
         set.len()
     ));
     Some(ITEM_FLAGS.get_or_init(|| set))
@@ -2202,6 +2213,170 @@ pub(crate) fn repair_corrupted_shop_stock_flags(fm: usize) -> usize {
     repaired
 }
 
+/// Verified Group-0 `k=6` flags that unlock the Combat Art equipment slot in Sekiro 1.06.
+pub(crate) const COMBAT_ART_SLOT_FLAGS: [u32; 2] = [6207, 6290];
+/// Paired Group-0 `k=6` flags that unlock the Ninjutsu equipment slot in Sekiro 1.06.
+pub(crate) const NINJUTSU_SLOT_FLAGS: [u32; 2] = [6208, 6291];
+
+/// Pure decision helper: returns which skill-slot unlock flags must be turned ON.
+pub(crate) fn missing_skill_slot_flags(
+    post_prologue: bool,
+    owns_combat_art_or_skill: bool,
+    owns_ninjutsu: bool,
+    f6207: bool,
+    f6290: bool,
+    f6208: bool,
+    f6291: bool,
+) -> Vec<u32> {
+    if !post_prologue {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if owns_combat_art_or_skill {
+        if !f6207 {
+            out.push(COMBAT_ART_SLOT_FLAGS[0]);
+        }
+        if !f6290 {
+            out.push(COMBAT_ART_SLOT_FLAGS[1]);
+        }
+    }
+    if owns_ninjutsu {
+        if !f6208 {
+            out.push(NINJUTSU_SLOT_FLAGS[0]);
+        }
+        if !f6291 {
+            out.push(NINJUTSU_SLOT_FLAGS[1]);
+        }
+    }
+    out
+}
+
+struct SkillUnlockCatalog {
+    skill_weapons: Vec<u32>,
+    skill_flags: Vec<u32>,
+    combat_art_goods: Vec<u32>,
+    ninjutsu_goods: Vec<u32>,
+}
+
+fn skill_unlock_catalog() -> Option<&'static SkillUnlockCatalog> {
+    use fromsoftware_shared::FromStatic;
+    use sekiro::param::{EQUIP_PARAM_GOODS_ST, ParamDef, SKILL_PARAM_ST};
+    use sekiro::sprj::SoloParamRepository;
+
+    static CATALOG: std::sync::OnceLock<SkillUnlockCatalog> = std::sync::OnceLock::new();
+    if let Some(c) = CATALOG.get() {
+        return Some(c);
+    }
+    let repo = unsafe { SoloParamRepository::instance() }.ok()?;
+    let mut skill_weapons = Vec::new();
+    let mut skill_flags = Vec::new();
+    let mut combat_art_goods = vec![2461u32]; // Floating Passage Text
+    let mut ninjutsu_goods = vec![2100u32, 2110, 2120]; // Bloodsmoke, Puppeteer, Bestowal
+
+    for p in repo.params() {
+        if p.struct_name() == SKILL_PARAM_ST::NAME {
+            let file = &*p.data;
+            let mut k = 0;
+            while let Some(r) = unsafe { file.get_row_by_index::<SKILL_PARAM_ST>(k) } {
+                for w in [
+                    r.acquire_weapon_id(),
+                    r.reinforce_weapon_id(),
+                    r.unenforement_wep_id(),
+                    r.virtual_weapon_id(),
+                ] {
+                    if w > 0 && w != 5000 && w != 110_000 {
+                        skill_weapons.push(w as u32);
+                    }
+                }
+                if r.unlock_event_flag() > 0 {
+                    skill_flags.push(r.unlock_event_flag() as u32);
+                }
+                k += 1;
+            }
+        } else if p.struct_name() == EQUIP_PARAM_GOODS_ST::NAME {
+            let file = &*p.data;
+            for (id, r) in unsafe { file.rows::<EQUIP_PARAM_GOODS_ST>() } {
+                match r.goods_type() {
+                    8 => ninjutsu_goods.push(id),
+                    9 => combat_art_goods.push(id),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    skill_weapons.sort_unstable();
+    skill_weapons.dedup();
+    skill_flags.sort_unstable();
+    skill_flags.dedup();
+    combat_art_goods.sort_unstable();
+    combat_art_goods.dedup();
+    ninjutsu_goods.sort_unstable();
+    ninjutsu_goods.dedup();
+
+    Some(CATALOG.get_or_init(|| SkillUnlockCatalog {
+        skill_weapons,
+        skill_flags,
+        combat_art_goods,
+        ninjutsu_goods,
+    }))
+}
+
+/// Repairs locked Combat Art (`6207`/`6290`) and Ninjutsu (`6208`/`6291`) equipment slot flags
+/// when the player already owns unlocked skills/arts/ninjutsu. Safe in bank 0 only.
+pub(crate) fn repair_skill_slot_flags(fm: usize) -> usize {
+    let f6207 = get_flag(fm, COMBAT_ART_SLOT_FLAGS[0]);
+    let f6290 = get_flag(fm, COMBAT_ART_SLOT_FLAGS[1]);
+    let f6208 = get_flag(fm, NINJUTSU_SLOT_FLAGS[0]);
+    let f6291 = get_flag(fm, NINJUTSU_SLOT_FLAGS[1]);
+    if f6207 && f6290 && f6208 && f6291 {
+        return 0;
+    }
+    if !any_idol_unlocked(fm) {
+        return 0;
+    }
+    let Some(cat) = skill_unlock_catalog() else {
+        return 0;
+    };
+    let owns_combat_art_or_skill = !(f6207 && f6290)
+        && (cat.skill_weapons.iter().any(|&id| crate::keyitems::owns_weapon(id) == Some(true))
+            || cat.skill_flags.iter().any(|&f| get_flag(fm, f))
+            || cat.combat_art_goods.iter().any(|&g| crate::keyitems::owns_goods(g) == Some(true)));
+    let owns_ninjutsu = !(f6208 && f6291)
+        && cat.ninjutsu_goods.iter().any(|&g| crate::keyitems::owns_goods(g) == Some(true));
+    let missing = missing_skill_slot_flags(true, owns_combat_art_or_skill, owns_ninjutsu, f6207, f6290, f6208, f6291);
+    if !missing.is_empty() {
+        for &id in &missing {
+            set_flag_direct(fm, id, true);
+        }
+        log::line(&format!(
+            "world: repaired locked skill slot flag(s) {missing:?} (combat_art={owns_combat_art_or_skill}, ninjutsu={owns_ninjutsu}, before=[6207={f6207}, 6290={f6290}, 6208={f6208}, 6291={f6291}])"
+        ));
+    }
+    missing.len()
+}
+
+static LAST_SKILL_SLOT_REPAIR_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Periodic frame task (solo and co-op): ensures Combat Art / Ninjutsu equipment slots unlock
+/// both for already-broken saves on load and immediately after a client learns skills mid-session.
+pub(crate) fn repair_skill_slots_tick(in_world_for: Duration) {
+    if in_world_for < Duration::from_secs(5) {
+        return;
+    }
+    let now_ms = crate::game::now_ms();
+    let prev = LAST_SKILL_SLOT_REPAIR_MS.load(Ordering::Acquire);
+    if prev != 0 && now_ms.saturating_sub(prev) < 2_000 {
+        return;
+    }
+    LAST_SKILL_SLOT_REPAIR_MS.store(now_ms, Ordering::Release);
+    let Some(fm) = real_world_flag_man() else { return };
+    if crate::game::remnant() || crate::game::boss_state().is_some() || crate::bossrules::spectating() {
+        return;
+    }
+    let _ = repair_skill_slot_flags(fm);
+}
+
 impl World {
     /// True if `id` is a per-player flag directly OR aliases (same resolved `FlagRecord` slot
     /// and bit offset) to any per-player flag.
@@ -2307,7 +2482,7 @@ impl World {
                 continue;
             }
             // Same door guard as the ring path (doors.rs).
-            if !on && self.known.get(&id) == Some(&true) && crate::doors::keep_open(id) {
+            if !on && crate::doors::keep_open(id, self.known.get(&id) == Some(&true)) {
                 self.write_quiet(id, true);
                 continue;
             }
@@ -2982,5 +3157,17 @@ mod tests {
         assert!(!is_repairable_unique_shop_good(3, 4200, 1, 71_100_907, 1, -1, false, false, false, false, false, 1, true));
         // Generic Key Item (e.g. Mask Fragment, Robert's Firecrackers, Iron Fortress) rejected to prevent duplication after hand-in/merge.
         assert!(!is_repairable_unique_shop_good(3, 2430, 1, 71_100_908, 1, -1, false, false, false, false, false, 1, false));
+    }
+
+    #[test]
+    fn missing_skill_slot_flags_respects_prologue_ownership_and_existing_bits() {
+        assert!(missing_skill_slot_flags(false, true, true, false, false, false, false).is_empty());
+        assert!(missing_skill_slot_flags(true, false, false, false, false, false, false).is_empty());
+        assert_eq!(missing_skill_slot_flags(true, true, false, false, false, false, false), vec![6207, 6290]);
+        assert_eq!(missing_skill_slot_flags(true, true, false, true, false, false, false), vec![6290]);
+        assert_eq!(missing_skill_slot_flags(true, false, true, false, false, false, false), vec![6208, 6291]);
+        assert_eq!(missing_skill_slot_flags(true, false, true, false, false, false, true), vec![6208]);
+        assert_eq!(missing_skill_slot_flags(true, true, true, false, false, false, false), vec![6207, 6290, 6208, 6291]);
+        assert!(missing_skill_slot_flags(true, true, true, true, true, true, true).is_empty());
     }
 }

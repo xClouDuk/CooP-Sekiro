@@ -862,6 +862,11 @@ pub(crate) fn owns_goods(goods_id: u32) -> Option<bool> {
     owns(GOODS | goods_id)
 }
 
+/// Returns whether the local player owns `EquipParamWeapon` row `weapon_id` (or `None` if inventory is unreadable).
+pub(crate) fn owns_weapon(weapon_id: u32) -> Option<bool> {
+    owns(weapon_id & 0x0FFF_FFFF)
+}
+
 /// Returns `(memory_goods_id, remnant_goods_id)` for a boss's primary `reward_lot`, if it awards a Memory (`5200..=5220`).
 pub(crate) fn boss_memory_and_remnant_ids(reward_lot: i32) -> Option<(u32, u32)> {
     if reward_lot <= 0 {

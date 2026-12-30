@@ -228,6 +228,11 @@ const STAGE_FAILED: u8 = 4;
 /// What the solo status line says (`solo_hint`).
 static STAGE: AtomicU8 = AtomicU8::new(STAGE_UNKNOWN);
 
+/// True once the player has rested at an idol after the tutorial and received the co-op items.
+pub fn items_granted() -> bool {
+    STAGE.load(Ordering::Relaxed) == STAGE_READY
+}
+
 /// Overlay text while there is no session (after "Co-op: ").
 pub fn solo_hint() -> String {
     if !ENABLED.load(Ordering::Relaxed) {

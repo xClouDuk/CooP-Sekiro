@@ -94,7 +94,7 @@ const PAD_BTN: &[&str] = &["Back", "Start", "L3", "R3", "None"];
 const TRANSPORT: &[&str] = &["Auto (Steam / UDP)", "Steam", "Direct UDP"];
 const BOSS_AGGRO: &[&str] = &["Default", "DPS", "Closest", "Random"];
 
-static ROWS: [RowDef; 43] = [
+static ROWS: [RowDef; 44] = [
     rn(41, "transport", "Connection mode", "Auto tries Steam then UDP; Steam or Direct UDP forces one.", Choice(TRANSPORT), HostOffline, &["auto", "steam", "udp"]),
     r(42, "steam_invites", "Steam invites", "On = private Steam invite lobbies. Off = password-matched lobbies.", OnOff, HostOffline),
     r(1, "enemy_health_scaling", "Enemy health", "Extra enemy health per added player. Host sets it.", Pct, Host),
@@ -138,6 +138,7 @@ static ROWS: [RowDef; 43] = [
     r(38, "native_notices", "Game-style notices", "Show some co-op messages as the game's own message.", OnOff, Local),
     r(39, "fps_unlock", "Unlock 120 fps", "Frame rate unlocked to 120 fps.", OnOff, Local),
     r(40, "vsync", "VSync", "Off is needed for 120 fps on a 60 Hz screen.", OnOff, Local),
+    r(44, "ultrawide", "Ultrawide fix", "Remove 16:9 black bars on ultrawide displays. Off restores normal 16:9.", OnOff, Local),
 ];
 
 /// The game's option list does not scroll past 11 rows (live test 2026-10-26: the selection leaves the view at row 11), so the page shows the first 11.

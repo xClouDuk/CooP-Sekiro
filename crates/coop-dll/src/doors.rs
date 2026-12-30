@@ -357,14 +357,31 @@ fn objact_near(anim: Option<Instant>, flag: Instant) -> bool {
     })
 }
 
+/// Group 6 `k == 0` ObjAct door flags (e.g. `61100610`, `61110602`, `61120700`).
+pub fn is_oneloop_door_flag(id: u32) -> bool {
+    (60_000_000..70_000_000).contains(&id) && (id / 1000 % 10) == 0
+}
+
 /// Guard 2: our own write switched `id` OFF; put it back on?
-fn keep_open_decision(friend_on: bool, known_door: bool, rest_quiet: bool) -> bool {
-    friend_on && known_door && !rest_quiet
+fn keep_open_decision(was_known_on: bool, friend_on: bool, persistent_door: bool, candidate_door: bool, rest_quiet: bool) -> bool {
+    persistent_door || (was_known_on && friend_on && candidate_door && !rest_quiet)
 }
 
 /// Guard 3: the friend sent OFF for `id`; ignore it?
-fn ignore_off_decision(on: bool, here_on: Option<bool>, known_door: bool, rest_quiet: bool) -> bool {
-    !on && here_on == Some(true) && known_door && !rest_quiet
+fn ignore_off_decision(on: bool, here_on: Option<bool>, persistent_door: bool, candidate_door: bool, rest_quiet: bool) -> bool {
+    !on && here_on == Some(true) && (persistent_door || (candidate_door && !rest_quiet))
+}
+
+/// Should a closed `6AABB0xxx` door flag be automatically repaired to ON?
+fn should_repair_closed_door(
+    door_flag: u32,
+    door_flag_on: bool,
+    paired_emevd_on: bool,
+    secret_passage_unlocked: bool,
+) -> bool {
+    !door_flag_on
+        && is_oneloop_door_flag(door_flag)
+        && (paired_emevd_on || (secret_passage_unlocked && door_flag / 10_000 == 6112))
 }
 
 /// Door flags are map flags (group 1 / 2) or ObjAct OneLoop door flags (group 6, k = 0,
@@ -424,6 +441,11 @@ struct State {
     logged_scan: bool,
     logged_doors: bool,
     fails_logged: Vec<&'static str>,
+    /// Solo/co-op automatic repair state (`repair_tick`).
+    repair_in_world: Duration,
+    repair_checks: usize,
+    repair_last_scan: Option<Instant>,
+    repair_loaded_flags: std::collections::BTreeSet<u32>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -444,8 +466,12 @@ fn rest_quiet(now: Instant) -> bool {
     crate::restsync::last_rest().is_some_and(|t| now.duration_since(t) < REST_QUIET)
 }
 
+fn is_persistent_door(s: &State, id: u32) -> bool {
+    is_oneloop_door_flag(id) || s.door_flags.contains(&id)
+}
+
 fn known_door(s: &State, id: u32) -> bool {
-    s.door_flags.contains(&id) || s.candidates.contains(&id)
+    is_persistent_door(s, id) || s.candidates.contains(&id)
 }
 
 /// `ObjActParam.playerAnimId` of every row (once the params are loaded).
@@ -591,22 +617,24 @@ pub fn friend_flag(id: u32, on: bool) {
     });
 }
 
-/// world.rs, our own write of `id` switching it OFF while it was on: true = it is a door
-/// flag the friend opened this session, and our ObjAct toggle just closed it (guard 2):
-/// the caller writes it back on quietly.
-pub fn keep_open(id: u32) -> bool {
+/// world.rs, our own write of `id` switching it OFF while it was on: true = it is a
+/// persistent door flag (always kept open once on) or a candidate door flag the friend
+/// opened this session (guard 2): the caller writes it back on quietly.
+pub fn keep_open(id: u32, was_known_on: bool) -> bool {
     if crate::idols::is_grayout_flag(id) {
         return false;
     }
     let now = Instant::now();
     let quiet = rest_quiet(now);
     with(|s| {
-        if !keep_open_decision(s.friend_on.contains(&id), known_door(s, id), quiet) {
+        let persistent = is_persistent_door(s, id);
+        let candidate = s.candidates.contains(&id);
+        if !keep_open_decision(was_known_on, s.friend_on.contains(&id), persistent, candidate, quiet) {
             return false;
         }
         s.kept_on += 1;
         let n = s.kept_on;
-        note_log(s, || format!("doors: our ObjAct toggled door flag {id} off, but the friend had opened it: kept on ({n} so far)"));
+        note_log(s, || format!("doors: our ObjAct toggled door flag {id} off (persistent={persistent}, was_known_on={was_known_on}): kept on ({n} so far)"));
         true
     })
 }
@@ -619,11 +647,11 @@ pub fn ignore_friend_off(id: u32, on: bool) -> bool {
     }
     let now = Instant::now();
     let quiet = rest_quiet(now);
-    let known = with(|s| known_door(s, id));
-    if !known {
+    let (persistent, candidate) = with(|s| (is_persistent_door(s, id), s.candidates.contains(&id)));
+    if !persistent && !candidate {
         return false;
     }
-    if !ignore_off_decision(on, crate::game::event_flag(id), known, quiet) {
+    if !ignore_off_decision(on, crate::game::event_flag(id), persistent, candidate, quiet) {
         return false;
     }
     with(|s| {
@@ -638,7 +666,7 @@ pub fn ignore_friend_off(id: u32, on: bool) -> bool {
 /// flag discovered in `door_flags` / `candidates`). Uses `try_lock` so callers like
 /// `bossgate` can never deadlock.
 pub fn is_known_door_flag(id: u32) -> bool {
-    if id / 10_000_000 % 10 == 6 && (id / 1000 % 10) == 0 {
+    if is_oneloop_door_flag(id) {
         return true;
     }
     STATE
@@ -863,6 +891,89 @@ pub fn tick(peer_anims: &[(u8, i32)], in_world_for: Duration) {
     }
 }
 
+/// Solo and co-op automatic save repair for doors whose ObjAct `6AABB0xxx` flag was toggled
+/// OFF while EMEVD's unlock flag remained ON (or whose flag is ON while the door is visually
+/// closed). Runs after each load and whenever the loaded area's door flags change.
+pub fn repair_tick(in_world_for: Duration) {
+    const REPAIR_AFTER_LOAD: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(11)];
+    const REPAIR_SCAN_EVERY: Duration = Duration::from_secs(2);
+    const SECRET_PASSAGE_UNLOCK: u32 = 11_120_295;
+
+    let now = Instant::now();
+    let due = with(|s| {
+        if in_world_for < s.repair_in_world {
+            s.repair_checks = 0;
+            s.repair_last_scan = None;
+            s.repair_loaded_flags.clear();
+        }
+        s.repair_in_world = in_world_for;
+        if in_world_for < Duration::from_secs(5) {
+            return false;
+        }
+        let scheduled = check_due(s.repair_checks, in_world_for, &REPAIR_AFTER_LOAD);
+        let periodic = s.repair_last_scan.is_none_or(|t| now.duration_since(t) >= REPAIR_SCAN_EVERY);
+        if !scheduled && !periodic {
+            return false;
+        }
+        if scheduled {
+            s.repair_checks += 1;
+        }
+        s.repair_last_scan = Some(now);
+        true
+    });
+    if !due {
+        return;
+    }
+    let Some(fm) = crate::world::real_world_flag_man() else { return };
+    if crate::game::remnant() || crate::game::boss_state().is_some() || crate::bossrules::spectating() {
+        return;
+    }
+
+    let all = doors();
+    if all.is_empty() {
+        return;
+    }
+
+    let secret_passage_unlocked = crate::game::event_flag(SECRET_PASSAGE_UNLOCK) == Some(true);
+    let current_flags: std::collections::BTreeSet<u32> = all.iter().map(|d| d.flag).collect();
+
+    with(|s| {
+        if current_flags != s.repair_loaded_flags {
+            s.repair_loaded_flags = current_flags;
+            let sample: Vec<u32> = s.repair_loaded_flags.iter().copied().take(24).collect();
+            log::line(&format!(
+                "doors: loaded doors changed: {} doors, flags {:?}",
+                all.len(),
+                sample
+            ));
+        }
+
+        for d in &all {
+            if s.non_door_flags.contains(&d.flag) {
+                continue;
+            }
+            match crate::game::event_flag(d.flag) {
+                Some(false) if is_oneloop_door_flag(d.flag) => {
+                    let paired_emevd = d.flag - 50_000_000;
+                    let paired_emevd_on = crate::game::event_flag(paired_emevd) == Some(true);
+                    if should_repair_closed_door(d.flag, false, paired_emevd_on, secret_passage_unlocked) {
+                        crate::world::set_flag_direct(fm, d.flag, true);
+                        open_if_closed(s, d, "repaired locked door");
+                        log::line(&format!(
+                            "doors: repaired closed door flag {} (emevd_paired={}, secret_passage={}): set ON and replayed open",
+                            d.flag, paired_emevd_on, secret_passage_unlocked
+                        ));
+                    }
+                }
+                Some(true) if !d.running => {
+                    open_if_closed(s, d, "door flag on but closed");
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
 /// Is the `done`-th check of a series (`at`: its times after the start) due `since` the start?
 fn check_due(done: usize, since: Duration, at: &[Duration]) -> bool {
     at.get(done).is_some_and(|&t| since >= t)
@@ -997,18 +1108,40 @@ mod tests {
 
     #[test]
     fn guard_decisions() {
-        // Guard 2: only a door flag the friend opened, never right after a rest.
-        assert!(keep_open_decision(true, true, false));
-        assert!(!keep_open_decision(false, true, false));
-        assert!(!keep_open_decision(true, false, false));
-        assert!(!keep_open_decision(true, true, true));
-        // Guard 3: a friend OFF of a known door flag that is on here.
-        assert!(ignore_off_decision(false, Some(true), true, false));
-        assert!(!ignore_off_decision(true, Some(true), true, false));
-        assert!(!ignore_off_decision(false, Some(false), true, false));
-        assert!(!ignore_off_decision(false, None, true, false));
-        assert!(!ignore_off_decision(false, Some(true), false, false));
-        assert!(!ignore_off_decision(false, Some(true), true, true));
+        // Guard 2: persistent doors are always kept open (even without friend_on / was_known_on / during rest quiet).
+        assert!(keep_open_decision(false, false, true, false, true));
+        assert!(keep_open_decision(true, true, true, false, false));
+        // Candidate (fallback) doors still require was_known_on && friend_on && !rest_quiet.
+        assert!(keep_open_decision(true, true, false, true, false));
+        assert!(!keep_open_decision(false, true, false, true, false));
+        assert!(!keep_open_decision(true, false, false, true, false));
+        assert!(!keep_open_decision(true, true, false, true, true));
+        assert!(!keep_open_decision(true, true, false, false, false));
+        // Guard 3: persistent doors always ignore friend OFF when ON here (even during rest quiet).
+        assert!(ignore_off_decision(false, Some(true), true, false, true));
+        assert!(!ignore_off_decision(true, Some(true), true, false, false));
+        assert!(!ignore_off_decision(false, Some(false), true, false, false));
+        assert!(!ignore_off_decision(false, None, true, false, false));
+        // Candidate doors ignore friend OFF only outside rest quiet.
+        assert!(ignore_off_decision(false, Some(true), false, true, false));
+        assert!(!ignore_off_decision(false, Some(true), false, true, true));
+        assert!(!ignore_off_decision(false, Some(true), false, false, false));
+    }
+
+    #[test]
+    fn oneloop_door_flag_and_repair_rules() {
+        assert!(is_oneloop_door_flag(61_120_700));
+        assert!(is_oneloop_door_flag(61_100_610));
+        assert!(!is_oneloop_door_flag(61_121_700));
+        assert!(!is_oneloop_door_flag(11_120_700));
+        // Repair triggers when door flag is OFF and either paired EMEVD is ON or Secret Passage is unlocked in block 6112.
+        assert!(should_repair_closed_door(61_120_700, false, true, false));
+        assert!(should_repair_closed_door(61_120_700, false, false, true));
+        assert!(should_repair_closed_door(61_100_610, false, true, false));
+        assert!(!should_repair_closed_door(61_100_610, false, false, true), "wrong block for secret passage");
+        assert!(!should_repair_closed_door(61_120_700, true, true, true), "already on");
+        assert!(!should_repair_closed_door(61_120_700, false, false, false), "never unlocked");
+        assert!(!should_repair_closed_door(61_121_700, false, true, true), "not k == 0");
     }
 
     #[test]

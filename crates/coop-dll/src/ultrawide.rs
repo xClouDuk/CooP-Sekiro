@@ -218,7 +218,7 @@ fn internal_size() -> Option<(i32, i32)> {
 /// *before* the game's boot code reads `GraphicsConfig.xml` and computes the initial viewport.
 pub fn install_early() -> bool {
     if !ENABLED.load(Relaxed) {
-        return install();
+        return false;
     }
     let pat = crate::fps::pattern(PATTERN_SCALING);
     let t0 = std::time::Instant::now();
@@ -237,15 +237,10 @@ pub fn install_early() -> bool {
 }
 
 pub fn install() -> bool {
-    if !ENABLED.load(Relaxed) {
-        if !INSTALLED.swap(true, Release) {
-            log::line("ultrawide: off (ultrawide = 0), the game's own 16:9 handling stays");
-        }
-        return false;
-    }
     if INSTALLED.swap(true, Release) {
         return SCALING_SITE.load(Acquire) != 0;
     }
+    let enabled = ENABLED.load(Relaxed);
     let desk = desktop();
     let mut ok = false;
 
@@ -286,6 +281,15 @@ pub fn install() -> bool {
         }
     } else {
         log::line("ultrawide: .text not found, nothing patched");
+    }
+
+    if !enabled {
+        // Leave code and resolution table untouched while disabled at startup, while keeping
+        // scanned sites available for live On↔Off toggling from the settings menu.
+        CLAMP_STATE.store(1, Relaxed);
+        FOV_STATE.store(100, Relaxed);
+        log::line("ultrawide: off (ultrawide = 0), sites scanned read-only; the game's own 16:9 handling stays");
+        return false;
     }
 
     // 4. The resolution list.
